@@ -215,6 +215,17 @@ assert.equal(decoded([0x38, 0xd8]).mnemonic, 'cmp');
   await engine.undoApply(fixture.game);
   assert.deepEqual(fixture.process.dna(), beforePartialApply);
 
+  const legacyTemplateDna = selection.dna.replace('gene_shape_0={ "shape_pos"', 'gene_shape_0={ "retired_template"');
+  const legacyPrepared = await engine.prepareApply(fixture.game, { ...selection, dna: legacyTemplateDna });
+  assert.match(legacyPrepared.report.message, /1 unresolved template reference uses the selected character’s current template/);
+  const beforeLegacyApply = fixture.process.dna();
+  const legacyGeneIndex = fixture.catalog.genes.findIndex((gene) => gene.name === 'gene_shape_0');
+  await engine.confirmApply(fixture.game, legacyPrepared.token);
+  assert.equal(fixture.process.dna()[legacyGeneIndex * 4], beforeLegacyApply[legacyGeneIndex * 4], 'Live Apply retains the target template for an ambiguous retired name.');
+  assert.equal(fixture.process.dna()[legacyGeneIndex * 4 + 1], 211, 'Live Apply still writes the archived scalar value.');
+  await engine.undoApply(fixture.game);
+  assert.deepEqual(fixture.process.dna(), beforeLegacyApply);
+
   const changedTarget = await engine.prepareApply(fixture.game, selection);
   fixture.process.patch(fixture.process.objects.window, 0xc8, 2, 4);
   const beforeRejectedWrite = fixture.process.writeCalls.length;

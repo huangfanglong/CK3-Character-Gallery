@@ -216,6 +216,8 @@ function persistentDnaToRaw(text, catalog, options = {}) {
      explicit patch over the previewed target instead of inventing default values. */
   if (missing.length && !baseRaw) throw dnaError(`the persistent DNA is missing ${missing.slice(0, 8).join(', ')}${missing.length > 8 ? '…' : ''}; the selected character’s current DNA is required to preserve those genes. No DNA was changed.`);
   const preserved = [];
+  const remappedTemplates = [];
+  const retainedTemplates = [];
   const bytes = [];
   for (const [index, gene] of catalog.genes.entries()) {
     const entry = entries.get(gene.name);
@@ -229,21 +231,41 @@ function persistentDnaToRaw(text, catalog, options = {}) {
     else {
       for (let strand = 0; strand < 2; strand++) {
         const name = entry.parts[strand * 2].template;
-        if (!Object.hasOwn(gene.templates, name)) throw dnaError(`${gene.name} has no template named “${name}” in this installation. No DNA was changed.`);
-        bytes.push(byte(gene.templates[name], `${gene.name} template`), entry.parts[strand * 2 + 1].value);
+        let templateIndex;
+        if (Object.hasOwn(gene.templates, name)) templateIndex = gene.templates[name];
+        else {
+          /* Older saves and AGOT releases can contain empty or retired template names.
+             Resolve only choices that are unambiguous in the active files. For a genuinely
+             ambiguous shape, retain the target's current template instead of guessing a
+             different face or dragon; the archived scalar value still applies. */
+          const canonicalName = gene.name.replace(/^gene_/, '');
+          if (gene.byIndex.size === 1) {
+            templateIndex = gene.byIndex.keys().next().value;
+            remappedTemplates.push(gene.name);
+          } else if (Object.hasOwn(gene.templates, canonicalName)) {
+            templateIndex = gene.templates[canonicalName];
+            remappedTemplates.push(gene.name);
+          } else if (baseRaw && gene.byIndex.has(baseRaw[index * 4 + strand * 2])) {
+            templateIndex = baseRaw[index * 4 + strand * 2];
+            retainedTemplates.push(gene.name);
+          } else throw dnaError(`${gene.name} has no template named “${name}” in this installation. No DNA was changed.`);
+        }
+        bytes.push(byte(templateIndex, `${gene.name} template`), entry.parts[strand * 2 + 1].value);
       }
     }
   }
   const raw = Buffer.from(bytes);
-  return { raw, report: conversionReport(catalog, unsupported, { ignored, preserved }) };
+  return { raw, report: conversionReport(catalog, unsupported, { ignored, preserved, remappedTemplates, retainedTemplates }) };
 }
 
-function conversionReport(catalog, unsupported, { ignored = [], preserved = [] } = {}) {
+function conversionReport(catalog, unsupported, { ignored = [], preserved = [], remappedTemplates = [], retainedTemplates = [] } = {}) {
   const excluded = [...new Set(unsupported)];
   const details = ['Hair, beard, clothing, and other special appearance entries are not part of CK3’s raw DNA array'];
   if (excluded.length) details.push(`${excluded.length} special appearance entr${excluded.length === 1 ? 'y was' : 'ies were'} excluded`);
   if (ignored.length) details.push(`${ignored.length} unknown gene${ignored.length === 1 ? ' was' : 's were'} ignored`);
   if (preserved.length) details.push(`${preserved.length} missing gene${preserved.length === 1 ? ' retains' : 's retain'} the selected character’s current values`);
+  if (remappedTemplates.length) details.push(`${remappedTemplates.length} obsolete template reference${remappedTemplates.length === 1 ? ' was' : 's were'} remapped through active gene metadata`);
+  if (retainedTemplates.length) details.push(`${retainedTemplates.length} unresolved template reference${retainedTemplates.length === 1 ? ' uses' : 's use'} the selected character’s current template${retainedTemplates.length === 1 ? '' : 's'}`);
   return {
     geneCount: catalog.genes.length,
     catalogHash: catalog.hash || '',

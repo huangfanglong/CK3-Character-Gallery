@@ -39,6 +39,23 @@ assert.deepEqual(persistentDnaToRaw(imported, newCatalog).raw, updated.raw, 'Per
 assert.deepEqual(Object.keys(updated), ['raw', 'report']);
 assert.equal(JSON.stringify(updated.report).includes(updated.raw.toString('base64')), false);
 assert.match(updated.report.message, /Hair, beard, clothing/);
+assert.doesNotMatch(updated.report.message, /obsolete|unresolved template/);
+
+const emptySingleTemplate = persistentDnaToRaw(original.replaceAll('"none"', '""'), newCatalog);
+assert.deepEqual(emptySingleTemplate.raw, updated.raw, 'An empty legacy template resolves when the active gene has only one possible template.');
+assert.match(emptySingleTemplate.report.message, /2 obsolete template references were remapped/);
+const canonicalSources = sources({ reordered: true, shifted: true });
+canonicalSources[1].text = canonicalSources[1].text.replace('gene_shape_0={\nshape_neg=', 'gene_shape_0={\nshape_0={ index=2 }\nshape_neg=');
+const canonicalCatalog = createGeneCatalog(canonicalSources);
+const canonicalDna = original.replace('gene_shape_0={ "shape_pos"', 'gene_shape_0={ ""');
+const canonicalIndex = canonicalCatalog.genes.findIndex((gene) => gene.name === 'gene_shape_0');
+const canonicalConverted = persistentDnaToRaw(canonicalDna, canonicalCatalog);
+assert.deepEqual([...canonicalConverted.raw.subarray(canonicalIndex * 4, canonicalIndex * 4 + 4)], [2, 144, 3, 115], 'A gene-name-derived default resolves an obsolete template without guessing among unrelated templates.');
+const targetTemplateRaw = Buffer.from(updated.raw);
+targetTemplateRaw[3 * 4] = 7;
+const targetTemplateFallback = persistentDnaToRaw(original.replace('gene_shape_0={ "shape_pos"', 'gene_shape_0={ "retired_template"'), newCatalog, { baseRaw: targetTemplateRaw });
+assert.deepEqual([...targetTemplateFallback.raw.subarray(3 * 4, 3 * 4 + 4)], [7, 144, 3, 115], 'An ambiguous retired template retains only the target template and still applies the archived scalar value.');
+assert.match(targetTemplateFallback.report.message, /1 unresolved template reference uses the selected character’s current template/);
 
 const withUnsupported = original.replace('\n\t}', '\n\thairstyles={ "all_hairstyles" 0 "all_hairstyles" 0 }\n\tbeards={ "no_beard" 0 "no_beard" 0 }\n\t}');
 const unsupported = persistentDnaToRaw(withUnsupported, newCatalog);
