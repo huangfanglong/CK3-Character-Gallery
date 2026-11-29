@@ -379,6 +379,19 @@ class GameDockService {
     return { pid: game.processId, executablePath: game.executablePath };
   }
 
+  prewarmCapture() {
+    const prewarm = this.options.prewarmCapture;
+    const gameHwnd = this.dock?.game?.hwnd;
+    if (!prewarm || !gameHwnd) return false;
+    try {
+      Promise.resolve(prewarm(gameHwnd, this.dock?.state.draftId || '')).catch((error) => this.logger.error('CK3 capture pre-warm failed:', error));
+      return true;
+    } catch (error) {
+      this.logger.error('CK3 capture pre-warm failed:', error);
+      return false;
+    }
+  }
+
   validateCaptureContext(context) {
     if (context === undefined || context === null) return null;
     if (typeof context !== 'object' || Array.isArray(context)) throw new Error('The dock capture context is invalid.');
@@ -542,6 +555,7 @@ class GameDockService {
       /* Quick Add only stages DNA. The editable draft must explicitly save or frame
          before any archive record exists, so Cancel always leaves the gallery unchanged. */
       this.dock.update({ mode: 'draft', draftId, characterId: '', characterName: '', dnaReady: true, dnaAttached: false, liveImported: false, capture: null, crop: null, busy: false, error: '', message: 'Name the character, then save its DNA or create and frame a portrait.' });
+      this.prewarmCapture();
       return { ok: true };
     }
     if (MUTATING_COMMANDS.has(type) && this.mutation) return { ok: false, error: 'Another archive action is still finishing.' };
@@ -584,6 +598,7 @@ class GameDockService {
         const draftId = this.createId();
         this.draftDna = result.dna;
         this.dock.update({ mode: 'draft', busy: false, draftId, characterId: '', characterName: result.target.name, dnaReady: true, dnaAttached: true, liveImported: true, capture: null, crop: null, error: '', liveRetry: false, message: `${result.geneCount} genes imported as persistent DNA. Hairstyle, beard, and clothing are not in this DNA array.` });
+        this.prewarmCapture();
         this.lastLiveCommand = null;
         return { ok: true };
       }
@@ -758,10 +773,10 @@ class GameDockService {
       this.dock.update({ mode: 'success', capture: null, crop: null, message: 'Portrait and DNA saved.', undoUntil: Date.now() + 12_000, busy: false });
     } else if (status?.state === 'failed') {
       this.dock.update({ mode: 'error', capture: null, error: String(status.message || 'The portrait could not be captured.').slice(0, 256), busy: false });
-    } else if (status?.state === 'armed') {
-      /* Armed means the stream is ready to frame, not that a recording has started.
-         Keep the opening state until createFromDock publishes its crop and clears busy. */
-      this.dock.update({ mode: 'framing', capture: null, busy: true });
+    } else if (status?.state === 'armed' || (status?.state === 'starting' && capture.phase === 'arming')) {
+      /* createFromDock already published the opening/framing state. These intermediate
+         startup updates only replace identical controls and resync native hit regions. */
+      return true;
     } else if (status?.state) {
       this.dock.update({ mode: 'capture', capture: { state: status.state, startedAt: status.startedAt || 0, deadline: status.deadline || 0 }, busy: false });
     }

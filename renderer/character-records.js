@@ -44,7 +44,9 @@ async function createCharacterRecord({ name = '', dna = '', galleryName = '', se
     cancelBatchSelection(false);
   }
   state.modal = null;
-  render();
+  /* Dock creation is followed by saveLibrary()'s authoritative render. Rendering the
+     unselected record here as well only blocks capture startup with duplicate work. */
+  if (select) render();
   if (await saveLibrary()) return { character, galleryName: gallery.name };
   gallery.characters = gallery.characters.filter((item) => item.id !== character.id);
   if (previewSnapshot) {

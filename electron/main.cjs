@@ -12,6 +12,7 @@ const { PortraitWorkerClient } = require('./portrait-worker-client.cjs');
 const { saveCaptureVideo } = require('./capture-video.cjs');
 const { isCaptureShortcut } = require('./capture-shortcuts.cjs');
 const { CaptureSessionManager } = require('./capture-session-manager.cjs');
+const { CaptureSourceProvider } = require('./capture-source-provider.cjs');
 const { CaptureHud } = require('./capture-hud.cjs');
 const { CursorlessCapture, CURSORLESS_FRAME_BYTES } = require('./cursorless-capture.cjs');
 const { GameDockService } = require('./game-dock-service.cjs');
@@ -32,7 +33,8 @@ const portraitSources = new PortraitSourceManager({ worker: portraitWorker, crea
 const portraitPreviews = new PortraitPreviewStore();
 let portraitPreviewDrainInProgress = false;
 let portraitPreviewDrainComplete = false;
-const captureSources = new Map();
+const captureSourceProvider = new CaptureSourceProvider(desktopCapturer);
+const captureSources = captureSourceProvider.sources;
 const captureSessions = new CaptureSessionManager(globalShortcut, crypto.randomUUID);
 const cursorlessCapture = new CursorlessCapture({ workerPath: path.join(__dirname, 'windows-cursorless-capture-worker.cjs') });
 let captureHud = null;
@@ -78,6 +80,7 @@ function ensureGameDock() {
     htmlPath: path.join(__dirname, 'game-dock.html'),
     preloadPath: path.join(__dirname, 'game-dock-preload.cjs'),
     preferencesPath: path.join(dataDirectory(), 'ui-settings.json'),
+    prewarmCapture: (gameHwnd, draftId) => captureSourceProvider.prewarm(gameHwnd, draftId),
   });
   gameDock.mainWindowWebContentsId = mainWindowWebContentsId;
   return gameDock;
@@ -454,14 +457,7 @@ ipcMain.handle('library:release-image-source', (event, sourceId) => {
 ipcMain.handle('capture:list-sources', async (event, gameHwnd = '') => {
   requireTrustedCaptureSender(event);
   const hwnd = gameHwnd ? ensureGameDock().validateGameHwnd(gameHwnd) : '';
-  const sources = await desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 320, height: 180 } });
-  captureSources.clear();
-  return sources.filter((source) => hwnd
-    ? source.id.startsWith(`window:${hwnd}:`)
-    : /crusader kings iii/i.test(source.name)).map((source) => {
-    captureSources.set(source.id, source);
-    return { id: source.id, name: source.name, thumbnail: source.thumbnail.toDataURL() };
-  });
+  return captureSourceProvider.list(hwnd);
 });
 
 ipcMain.handle('capture:arm', (event, sourceId, shortcut, context) => {

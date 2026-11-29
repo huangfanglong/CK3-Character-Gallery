@@ -39,6 +39,7 @@ function fixture(options = {}) {
     ...(Object.hasOwn(options, 'preferences') ? { preferences: options.preferences } : { preferences: { enabled: true, position: 'center', collection: 'Court' } }),
     preferencesPath: options.preferencesPath || '',
     rendererCommandTimeoutMs: options.rendererCommandTimeoutMs,
+    prewarmCapture: options.prewarmCapture,
   });
   service.mainWindowWebContentsId = contents.id;
   return { dock, commands, cancellations, gameLosses, contents, service, setClipboard(value) { clipboard = value; }, reads: () => reads, galleryShows: () => galleryShows };
@@ -90,13 +91,15 @@ function fixture(options = {}) {
   assert.equal(valid.service.draftDna, '', 'Draft DNA is cleared after the create command completes.');
   await valid.service.handleCommand({ operationId: 'op-3', type: 'cancel-draft', payload: {} });
 
-  const fast = fixture();
+  const prewarmedWindows = [];
+  const fast = fixture({ prewarmCapture(gameHwnd, draftId) { prewarmedWindows.push([gameHwnd, draftId]); return Promise.resolve([]); } });
   fast.setClipboard(validDna);
   const staged = await fast.service.handleCommand({ operationId: 'op-fast', type: 'quick-add', payload: {} });
   assert.equal(staged.ok, true);
   assert.equal(fast.commands.length, 0, 'Quick Add stages DNA without immediately creating an archive record.');
   assert.equal(fast.dock.state.mode, 'draft');
   assert.equal(fast.dock.state.characterName, '', 'The dock draft starts with an editable name.');
+  assert.deepEqual(prewarmedWindows, [['42', 'draft-1']], 'Source enumeration starts for the exact draft while the user edits it.');
   await fast.service.handleCommand({ operationId: 'op-fast-cancel', type: 'cancel-draft', payload: {} });
   assert.equal(fast.commands.length, 0, 'Cancelling a staged Quick Add cannot touch the archive.');
   assert.equal(fast.dock.state.mode, 'compact');
@@ -234,8 +237,12 @@ function fixture(options = {}) {
 
   const framing = fixture();
   framing.dock.state.draftId = 'draft-framing';
-  assert.equal(framing.service.updateCapture({ dockDraftId: 'draft-framing' }, { state: 'armed' }), true);
-  assert.equal(framing.dock.state.mode, 'framing', 'Arming the stream must not replace the framing controls with recording controls.');
+  framing.dock.update({ mode: 'framing', capture: null, busy: true });
+  const openingUpdates = framing.dock.updates.length;
+  assert.equal(framing.service.updateCapture({ dockDraftId: 'draft-framing', phase: 'arming' }, { state: 'starting' }), true);
+  assert.equal(framing.service.updateCapture({ dockDraftId: 'draft-framing', phase: 'armed' }, { state: 'armed' }), true);
+  assert.equal(framing.dock.updates.length, openingUpdates, 'Intermediate stream-startup statuses do not re-render the dock.');
+  assert.equal(framing.dock.state.mode, 'framing', 'Startup statuses preserve the framing controls.');
   assert.equal(framing.dock.state.capture, null, 'An armed stream is not an active recording.');
   assert.equal(framing.dock.state.busy, true, 'Framing stays busy until the renderer publishes a ready crop.');
   framing.service.updateFromRenderer({ draftId: 'draft-framing', mode: 'framing', busy: false, capture: null, crop: { centerX: .5, centerY: .5, size: .5 }, sourceSize: { width: 2560, height: 1440 } });

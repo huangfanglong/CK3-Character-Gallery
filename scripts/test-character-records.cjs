@@ -12,7 +12,8 @@ const context = {
     preview: false, modal: null, sort: 'recent', allGalleries: false,
   },
   saveResult: true,
-  render() {},
+  renderCalls: 0,
+  render() { context.renderCalls += 1; },
   showToast() {},
   cancelBatchSelection() {},
   resetSelection(id = null) { context.state.activeId = id; context.state.focusContext = 'character'; context.state.selectedVariantIndex = null; },
@@ -29,11 +30,13 @@ vm.runInContext(fs.readFileSync(require.resolve('../renderer/character-records.j
   assert.equal(created.character.dna, 'dna-value');
   assert.equal(context.state.activeId, created.character.id);
   assert.equal(context.state.galleries[0].characters.length, 1);
+  const rendersAfterSelection = context.renderCalls;
 
   const automatic = await context.createCharacterRecord({ name: '', galleryName: 'Other', select: false });
   const second = await context.createCharacterRecord({ name: '', galleryName: 'Other', select: false });
   assert.equal(automatic.character.name, 'Unnamed character');
   assert.equal(second.character.name, 'Unnamed character 2');
+  assert.equal(context.renderCalls, rendersAfterSelection, 'Background dock creation leaves rendering to saveLibrary instead of rendering twice.');
   assert.equal(context.state.activeId, created.character.id, 'Background quick-add must not change the current selection.');
 
   await assert.rejects(() => context.createCharacterRecord({ name: 'Nobody', galleryName: 'Deleted collection' }), /no longer exists/);
