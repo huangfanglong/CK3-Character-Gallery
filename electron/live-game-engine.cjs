@@ -89,10 +89,11 @@ class LiveGameEngine {
     this.assertEnabled();
     const session = await this.prepareSession(validGame(this.game));
     const opened = this.process.open(this.game.pid, this.game.executablePath, write);
-    if (opened.base !== session.base || opened.size < session.layout.windowVtableRva) throw new Error('CK3’s executable image changed. Restart Live Game Link.');
     this.activeHandle = opened.handle;
-    try { return await callback(opened, session); }
-    finally { this.activeHandle = null; this.process.close(opened.handle); }
+    try {
+      if (opened.base !== session.base || opened.size < session.layout.windowVtableRva) throw new Error('CK3’s executable image changed. Restart Live Game Link.');
+      return await callback(opened, session);
+    } finally { this.activeHandle = null; this.process.close(opened.handle); }
   }
   async heapObjects(handle, session) {
     if (session.heapObjects) return session.heapObjects;

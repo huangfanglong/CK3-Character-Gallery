@@ -136,16 +136,25 @@ async function main() {
     socket = await connect(await getPage());
     const bridgeReady = await runtimeCommand(socket, 1, "(async()=>{const deadline=Date.now()+5000;while(typeof window.galleryDesktop?.quit !== 'function' && Date.now()<deadline) await new Promise((resolve)=>setTimeout(resolve,25));return typeof window.galleryDesktop?.quit === 'function';})()", true);
     if (!bridgeReady) throw new Error('The production window bridge was not available.');
-    const closeScheduled = await runtimeCommand(socket, 2, "setTimeout(() => window.close(), 100); true");
-    if (!closeScheduled) throw new Error('The main-window close request was not scheduled.');
+    const closeScheduled = await runtimeCommand(socket, 2, `(()=>{
+      for(let index=0;index<5;index+=1){
+        void window.galleryDesktop.save([{name:'Queued Archive',characters:[{id:'queued-'+index,name:'Queued '+index,images:[],dna:'',tags:[],created:index,modified:index}]}]);
+      }
+      void window.galleryDesktop.save([{name:'Rejected trailing save',characters:[{}]}]).catch(()=>false);
+      setTimeout(()=>window.close(),100);
+      return true;
+    })()`);
+    if (!closeScheduled) throw new Error('The queued saves and main-window close request were not scheduled.');
     socket.close();
     socket = null;
     const exit = await waitForChildClose(SHUTDOWN_TIMEOUT_MS);
     const stderr = stderrText();
-    if (!exit) throw new Error(`Electron did not exit after the main window closed with a dock present.${stderr ? `\n${stderr}` : ''}`);
+    if (!exit) throw new Error(`Electron did not exit after the main window closed with queued saves and a dock present.${stderr ? `\n${stderr}` : ''}`);
     if (exit.code !== 0) throw new Error(`Electron exited with code ${exit.code} and signal ${exit.signal || 'none'}.${stderr ? `\n${stderr}` : ''}`);
     if (/Object has been destroyed/i.test(stderr)) throw new Error(`Electron accessed a destroyed object during shutdown.\n${stderr}`);
-    console.log('Main shutdown smoke test passed: closing the main window with a dock present exits cleanly without destroyed-object errors.');
+    const saved = JSON.parse(fs.readFileSync(path.join(smokeDataDirectory, 'galleries.json'), 'utf8'));
+    if (saved.length !== 1 || saved[0].name !== 'Queued Archive' || saved[0].characters[0]?.id !== 'queued-4') throw new Error(`Shutdown did not drain the last valid queued archive save (${JSON.stringify(saved)}).`);
+    console.log('Main shutdown smoke test passed: queued archive saves drain, a rejected trailing save cannot hang exit, and a dock closes cleanly.');
   } finally {
     socket?.close();
     cleanup();

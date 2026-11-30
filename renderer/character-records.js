@@ -7,23 +7,13 @@ function automaticCharacterName(gallery, baseName = 'Unnamed character') {
 }
 
 async function createCharacterRecord({ name = '', dna = '', galleryName = '', select = true } = {}) {
-  const previewSnapshot = state.preview ? {
-    galleries: state.galleries,
-    activeGallery: state.activeGallery,
-    allGalleries: state.allGalleries,
-    sort: state.sort,
-  } : null;
-  if (state.preview) {
-    state.preview = false;
-    state.galleries = [{ name: 'Default', characters: [] }];
-    state.activeGallery = 'Default';
-    state.allGalleries = false;
-    state.sort = 'recent';
-  }
+  const availableGalleries = state.preview ? localPreviewGalleries() : state.galleries;
   const gallery = galleryName
-    ? state.galleries.find((item) => item.name === galleryName)
-    : getGallery();
+    ? availableGalleries.find((item) => item.name === galleryName)
+    : state.preview ? availableGalleries[0] : getGallery();
   if (!gallery) throw new Error('The destination collection no longer exists. Choose another collection.');
+  const previousSelection = { activeId: state.activeId, focusContext: state.focusContext, selectedVariantIndex: state.selectedVariantIndex };
+  const previewSnapshot = state.preview ? leavePreviewLibrary() : null;
   const character = {
     id: crypto.randomUUID(),
     name: String(name || '').trim().slice(0, 120) || automaticCharacterName(gallery),
@@ -33,7 +23,6 @@ async function createCharacterRecord({ name = '', dna = '', galleryName = '', se
     created: Date.now(),
     modified: Date.now(),
   };
-  const previousSelection = { activeId: state.activeId, focusContext: state.focusContext, selectedVariantIndex: state.selectedVariantIndex };
   gallery.characters.push(character);
   if (select) {
     state.activeGallery = gallery.name;
@@ -49,13 +38,7 @@ async function createCharacterRecord({ name = '', dna = '', galleryName = '', se
   if (select) render();
   if (await saveLibrary()) return { character, galleryName: gallery.name };
   gallery.characters = gallery.characters.filter((item) => item.id !== character.id);
-  if (previewSnapshot) {
-    state.preview = true;
-    state.galleries = previewSnapshot.galleries;
-    state.activeGallery = previewSnapshot.activeGallery;
-    state.allGalleries = previewSnapshot.allGalleries;
-    state.sort = previewSnapshot.sort;
-  }
+  if (previewSnapshot) restorePreviewLibrary(previewSnapshot);
   state.activeId = previousSelection.activeId;
   state.focusContext = previousSelection.focusContext;
   state.selectedVariantIndex = previousSelection.selectedVariantIndex;

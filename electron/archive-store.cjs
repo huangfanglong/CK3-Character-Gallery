@@ -1,6 +1,6 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { MAX_COLLECTION_NAME_LENGTH } = require('./game-dock-commands.cjs');
+const { MAX_COLLECTION_NAME_LENGTH } = require('./collection-rules.cjs');
 
 const defaultGalleries = () => [{ name: 'Default', characters: [] }];
 
@@ -32,10 +32,22 @@ function validArchive(galleries) {
    Shorten them on load instead of quarantining an otherwise valid archive. */
 function capGalleryNames(galleries) {
   let capped = false;
+  const used = new Set();
   const normalized = galleries.map((gallery) => {
-    if (gallery.name.length <= MAX_COLLECTION_NAME_LENGTH) return gallery;
-    capped = true;
-    return { ...gallery, name: gallery.name.slice(0, MAX_COLLECTION_NAME_LENGTH) };
+    if (gallery.name.length <= MAX_COLLECTION_NAME_LENGTH && !capped) {
+      used.add(gallery.name.toLowerCase());
+      return gallery;
+    }
+    const base = gallery.name.slice(0, MAX_COLLECTION_NAME_LENGTH);
+    let name = base;
+    let suffix = 2;
+    while (used.has(name.toLowerCase())) {
+      const suffixText = ` (${suffix++})`;
+      name = `${base.slice(0, MAX_COLLECTION_NAME_LENGTH - suffixText.length)}${suffixText}`;
+    }
+    capped ||= name !== gallery.name;
+    used.add(name.toLowerCase());
+    return name === gallery.name ? gallery : { ...gallery, name };
   });
   return { galleries: normalized, capped };
 }

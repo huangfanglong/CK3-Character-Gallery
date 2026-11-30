@@ -287,7 +287,7 @@ function ensureImageUrls(character) {
   if (existingRequest) return existingRequest;
   const request = Promise.all(paths.map((imagePath) => desktop.imageUrl(imagePath)))
     .then((urls) => {
-      const current = getViewCharacters().find((item) => item.id === character.id);
+      const current = galleryForCharacter(character.id)?.characters.find((item) => item.id === character.id);
       if (!current || imagePathSignature(imagePathsFor(current)) !== signature) return false;
       imageUrlSignatures.set(urls, signature);
       state.imageUrls.set(character.id, urls);
@@ -1235,7 +1235,7 @@ function toggleBatchSelection(id, allowStart = false) {
 
 function selectAllVisibleCharacters() {
   if (!state.batchMode) return;
-  const visibleIds = visibleCharacters().map((character) => character.id);
+  const visibleIds = visibleCharacters().slice(0, state.visibleLimit || 48).map((character) => character.id);
   const allSelected = visibleIds.every((id) => state.selectedCharacterIds.has(id));
   visibleIds.forEach((id) => allSelected ? state.selectedCharacterIds.delete(id) : state.selectedCharacterIds.add(id));
   render();
@@ -1314,7 +1314,9 @@ function action(name) {
   }
   if (name === 'clear-gallery-search') { state.galleryQuery = ''; render(); document.querySelector('#collection-search-input')?.focus(); return; }
   if (name === 'toggle-sidebar') { document.querySelector('.sidebar')?.classList.toggle('is-open'); return; }
-  if (name === 'open-folder') return desktop?.openFolder(state.dataDirectory);
+  if (name === 'open-folder') return desktop?.openFolder(state.dataDirectory).catch((error) => {
+    showToast(readableError(error, 'The archive folder could not be opened.'), 'info');
+  });
   if (name === 'save-library') return saveLibraryWithToast();
   if (name === 'exit') return desktop?.quit();
   if (name === 'duplicate-shortcut') return duplicateSelectedCharacter();
@@ -1333,7 +1335,7 @@ function action(name) {
   if (name === 'close-filters') { state.filterPanelOpen = false; return render(); }
   if (name === 'clear-filters') return clearFilters();
   if (name === 'clear-search') { state.query = ''; clearFilters(false); state.filterPanelOpen = false; render(); }
-  if (name === 'start-blank') { state.preview = false; state.galleries = [{ name: 'Default', characters: [] }]; state.activeGallery = 'Default'; state.allGalleries = false; resetSelection(); clearFilters(false); state.filterPanelOpen = false; state.sort = 'recent'; cancelBatchSelection(false); render(); }
+  if (name === 'start-blank') { leavePreviewLibrary(); clearFilters(false); state.filterPanelOpen = false; cancelBatchSelection(false); render(); }
 }
 
 function showToast(message, type = 'success') {
@@ -1597,17 +1599,20 @@ async function boot() {
   try { loaded = desktop ? await desktop.load() : null; } catch (error) { loadError = error; }
   if (loaded?.galleries) {
     state.galleries = loaded.galleries.map((gallery) => ({ ...gallery, characters: gallery.characters.map(normalizedCharacter) }));
+    state.previewArchive = null;
     state.dataDirectory = loaded.dataDirectory;
     state.activeGallery = state.galleries[0]?.name || 'Default';
     state.sort = gallerySortMode();
     if (!state.galleries.some((gallery) => gallery.characters.length)) {
       state.preview = true;
+      state.previewArchive = state.galleries;
       state.galleries = [{ name: window.demoLibrary.name, characters: window.demoLibrary.characters.map((character) => ({ ...character, images: [] })) }];
       state.activeGallery = window.demoLibrary.name;
       state.sort = 'recent';
     }
   } else {
     state.preview = true;
+    state.previewArchive = [{ name: 'Default', characters: [] }];
     state.galleries = [{ name: window.demoLibrary.name, characters: window.demoLibrary.characters.map((character) => ({ ...character, images: [] })) }];
     state.activeGallery = window.demoLibrary.name;
   }

@@ -1,4 +1,4 @@
-const MAX_COLLECTION_NAME_LENGTH = 120;
+const { MAX_COLLECTION_NAME_LENGTH } = require('./collection-rules.cjs');
 
 const COMMAND_TYPES = new Set([
   'quick-add', 'select-collection', 'create-record', 'cancel-draft', 'discard-draft', 'finish-without-portrait',

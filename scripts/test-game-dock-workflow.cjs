@@ -30,7 +30,11 @@ const context = {
   },
   captureDockSnapshot: async () => true,
   toggleLiveCapture: async () => {},
-  releaseDockCapture: async () => { context.state.captureSession = null; },
+  releaseDockCapture: async (expectedDraftId) => {
+    if (expectedDraftId && context.state.captureSession?.dockDraftId !== expectedDraftId) return false;
+    context.state.captureSession = null;
+    return true;
+  },
 };
 context.getGallery = () => context.state.galleries.find((gallery) => gallery.name === context.state.activeGallery) || context.state.galleries[0];
 context.saveLibrary = async () => context.saveResult;
@@ -73,12 +77,23 @@ for (const file of ['character-records.js', 'game-dock-workflow.js']) vm.runInCo
   assert.equal(context.state.galleries[0].characters.length, 1, 'An expired Undo cannot delete the committed character.');
 
   context.state.modal = 'unrelated editor';
-  const busy = await context.processGameDockCommand({ operationId: 'op-6', type: 'create-record', payload: { draftId: 'draft-3', dna: 'dna-3', collection: 'Court', gameHwnd: '42' } });
+  const unrelatedCapture = { dock: true, dockDraftId: 'unrelated-capture' };
+  context.state.captureSession = unrelatedCapture;
+  const busy = await context.processGameDockCommand({ operationId: 'op-6', type: 'create-record', payload: { draftId: 'draft-3', name: 'Keep this name', dna: 'dna-3', collection: 'Court', frame: false, gameHwnd: '42' } });
   assert.equal(busy.ok, false);
   assert.match(busy.error, /Finish or cancel/);
   assert.equal(context.state.galleries[0].characters.length, 1);
   assert.equal(context.state.modal, 'unrelated editor');
+  assert.equal(context.state.captureSession, unrelatedCapture, 'A blocked draft cannot release another workflow’s active capture.');
   context.state.modal = null;
+  context.state.captureSession = null;
+  const busyRetry = await context.processGameDockCommand({ operationId: 'op-6-retry', type: 'retry', payload: { draftId: 'draft-3' } });
+  assert.equal(busyRetry.ok, true, JSON.stringify(busyRetry));
+  assert.equal(context.state.galleries[0].characters.length, 2, 'Retry creates the blocked draft once.');
+  assert.equal(context.state.galleries[0].characters.at(-1).name, 'Keep this name', 'Retry retains the name entered before the busy error.');
+  const busyUndo = await context.processGameDockCommand({ operationId: 'op-6-undo', type: 'undo-create', payload: { draftId: 'draft-3' } });
+  assert.equal(busyUndo.ok, true);
+  assert.equal(context.state.galleries[0].characters.length, 1);
 
   const missing = await context.processGameDockCommand({ operationId: 'op-7', type: 'create-record', payload: { draftId: 'draft-4', dna: 'dna', collection: 'Deleted', gameHwnd: '42' } });
   assert.equal(missing.ok, false);
@@ -225,5 +240,8 @@ for (const file of ['character-records.js', 'game-dock-workflow.js']) vm.runInCo
   context.state.gameDockPreferences = { collection: 'Sidecasts' };
   context.publishDockState({ draftId: 'live-import-draft', dnaReady: true, liveImported: true });
   assert.equal(context.dockUpdates.at(-1).collection, 'Sidecasts', 'An imported draft must keep the dock destination, not switch to the main window gallery.');
+  context.state.gameDockPreferences.collection = 'Deleted preference';
+  context.publishDockState();
+  assert.equal(context.dockUpdates.at(-1).collection, 'Court', 'A stale dock preference cannot override the available real collections.');
   console.log('Game dock workflow tests passed: creation, Undo, snapshots, safe retry, cancellation, duplicate prevention, and persistent dock destinations.');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

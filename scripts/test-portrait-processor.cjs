@@ -76,6 +76,22 @@ function transparentAnimationFixture() {
   return Buffer.from(gif.bytes());
 }
 
+function unsampledTransparencyFixture() {
+  const gif = GIFEncoder();
+  for (let index = 0; index < 25; index += 1) {
+    const rgba = new Uint8Array(2 * 2 * 4);
+    for (let offset = 0; offset < rgba.length; offset += 4) rgba.set([255, 0, 0, 255], offset);
+    if (index === 12) rgba.set([0, 0, 0, 0], 0);
+    const palette = quantize(rgba, 256, { format: 'rgba4444', oneBitAlpha: true });
+    const transparentIndex = palette.findIndex((color) => color[3] === 0);
+    gif.writeFrame(applyPalette(rgba, palette, 'rgba4444'), 2, 2, {
+      palette, delay: 40, repeat: 0, transparent: transparentIndex >= 0, transparentIndex, dispose: 2,
+    });
+  }
+  gif.finish();
+  return Buffer.from(gif.bytes());
+}
+
 function invalidFrameDescriptorFixture() {
   const input = animatedFixture();
   const descriptor = input.indexOf(0x2c);
@@ -131,6 +147,12 @@ async function main() {
 
   const transparentAnimationOutput = await processPortraitCrop(transparentAnimationFixture(), { x: 0, y: 0, size: 2 });
   assert.deepEqual(parseGIF(arrayBufferFor(transparentAnimationOutput.data)).frames.filter((frame) => frame.image).map((frame) => frame.gce?.extras.disposal), [2, 2]);
+
+  const unsampledTransparentOutput = await processPortraitCrop(unsampledTransparencyFixture(), { x: 0, y: 0, size: 2 });
+  const unsampledTransparentFrames = decompressFrames(parseGIF(arrayBufferFor(unsampledTransparentOutput.data)), true);
+  assert.equal(unsampledTransparentFrames.length, 25);
+  assert.equal(unsampledTransparentFrames[12].patch[3], 0, 'Transparency on a frame skipped by palette sampling is preserved.');
+  assert.ok(unsampledTransparentFrames.every((frame, index) => index === 12 || frame.patch[3] === 255), 'Other animation frames remain opaque.');
 
   await assert.rejects(() => inspectPortraitSource(input, { maxBytes: input.length - 1 }), /50 MB|file-size limit/i);
   await assert.rejects(() => inspectPortraitSource(input, { maxFrames: 1 }), /300 frames|frame limit/i);

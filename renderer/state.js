@@ -36,6 +36,7 @@ const state = {
   view: 'cards',
   livingContact: localStorage.getItem('ck3-living-contact') === 'true',
   preview: false,
+  previewArchive: null,
   dataDirectory: '',
   startupWarning: '',
   modal: null,
@@ -64,6 +65,49 @@ function resetSelection(activeId = null) {
   state.focusContext = 'character';
   state.selectedVariantIndex = null;
   state.quickTab = 'overview';
+}
+
+function localPreviewGalleries() {
+  return Array.isArray(state.previewArchive) && state.previewArchive.length
+    ? state.previewArchive
+    : [{ name: 'Default', characters: [] }];
+}
+
+function leavePreviewLibrary() {
+  if (!state.preview) return null;
+  const snapshot = {
+    galleries: state.galleries,
+    previewArchive: state.previewArchive,
+    activeGallery: state.activeGallery,
+    allGalleries: state.allGalleries,
+    sort: state.sort,
+    activeId: state.activeId,
+    focusContext: state.focusContext,
+    selectedVariantIndex: state.selectedVariantIndex,
+    quickTab: state.quickTab,
+  };
+  state.galleries = localPreviewGalleries();
+  state.previewArchive = null;
+  state.preview = false;
+  state.activeGallery = state.galleries[0].name;
+  state.allGalleries = false;
+  state.sort = 'recent';
+  resetSelection();
+  return snapshot;
+}
+
+function restorePreviewLibrary(snapshot) {
+  if (!snapshot) return;
+  state.preview = true;
+  state.galleries = snapshot.galleries;
+  state.previewArchive = snapshot.previewArchive;
+  state.activeGallery = snapshot.activeGallery;
+  state.allGalleries = snapshot.allGalleries;
+  state.sort = snapshot.sort;
+  state.activeId = snapshot.activeId;
+  state.focusContext = snapshot.focusContext;
+  state.selectedVariantIndex = snapshot.selectedVariantIndex;
+  state.quickTab = snapshot.quickTab;
 }
 
 function hasMaximumPortraits(character) {

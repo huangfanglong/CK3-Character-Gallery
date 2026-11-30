@@ -18,6 +18,25 @@ assert.throws(() => decoded([0x62]), /Unsupported/);
 assert.equal(decoded([0x32, 0xc0]).mnemonic, 'xor');
 assert.equal(decoded([0x32, 0xc0]).operands[0].name, 'al');
 assert.equal(decoded([0x38, 0xd8]).mnemonic, 'cmp');
+assert.deepEqual(decoded([0x38, 0xd8]).operands.map((operand) => operand.name), ['al', 'bl']);
+assert.equal(decoded([0x3c, 0x12]).operands[0].name, 'al');
+assert.equal(decoded([0xa8, 0x12]).operands[0].name, 'al');
+for (const bytes of [
+  [0x66, 0x81, 0xc0, 0x34, 0x12],
+  [0x66, 0xf7, 0xc0, 0x34, 0x12],
+  [0x66, 0xc7, 0xc0, 0x34, 0x12],
+  [0x66, 0x05, 0x34, 0x12],
+  [0x66, 0xa9, 0x34, 0x12],
+  [0x66, 0x68, 0x34, 0x12],
+]) {
+  const instruction = decoded([...bytes, 0x90]);
+  assert.equal(instruction.size, bytes.length, `16-bit immediate size for ${bytes.map((byte) => byte.toString(16)).join(' ')}`);
+  assert.equal(instruction.operands.at(-1).value, 0x1234);
+  assert.equal(decodeX64(Buffer.from([...bytes, 0x90]), instruction.size).mnemonic, 'nop', 'The following instruction starts at the correct boundary.');
+}
+assert.equal(decoded([0x66, 0xa9, 0x34, 0x12]).operands[0].name, 'ax');
+assert.equal(decoded([0xc7, 0xc0, 0x78, 0x56, 0x34, 0x12]).size, 6, '32-bit immediate behavior is unchanged.');
+assert.equal(decoded([0x48, 0xc7, 0xc0, 0x78, 0x56, 0x34, 0x12]).size, 7, 'REX.W keeps a 32-bit immediate.');
 
 (async () => {
   const fixture = liveFixture();
@@ -68,6 +87,13 @@ assert.equal(decoded([0x38, 0xd8]).mnemonic, 'cmp');
   assert.deepEqual(detected.target, { id: 1, name: 'Aella', nameIsKey: true });
   assert.equal(fixture.process.openCalls.at(-1).write, false, 'Target detection uses a read-only handle.');
   assert.equal(fixture.process.handles.size, 0, 'Detection closes its process handle.');
+  const sessionBase = engine.session.base;
+  engine.session.base = BASE + 1n;
+  for (let attempt = 0; attempt < 3; attempt += 1) await assert.rejects(engine.detect(fixture.game), /executable image changed/);
+  assert.equal(fixture.process.handles.size, 0, 'Every refused executable-image check closes its process handle.');
+  engine.session.base = sessionBase;
+  await assert.rejects(engine.withProcess(false, async () => { throw new Error('Callback failure fixture'); }), /Callback failure fixture/);
+  assert.equal(fixture.process.handles.size, 0, 'A callback failure also closes its process handle.');
   assert.deepEqual(sanitizeResult('detect', { target: { id: 1, name: 'Aella' }, raw: fixture.process.dna() }), { target: { id: 1, name: 'Aella', nameIsKey: true } }, 'Detection exposes identity without exposing raw DNA.');
 
   const candidateIds = liveFixture();

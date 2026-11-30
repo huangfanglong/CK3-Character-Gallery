@@ -203,7 +203,7 @@ async function handleModalAction(name) {
     state.pendingPortraitSource = null;
     state.pendingDnaSource = null;
     try {
-      await createCharacterRecord({ name: nameValue, dna: dnaSource || '', galleryName: getGallery()?.name, select: true });
+      await createCharacterRecord({ name: nameValue, dna: dnaSource || '', galleryName: state.preview ? '' : getGallery()?.name, select: true });
     } catch (error) {
       releaseCropSource(portraitSource);
       showToast(readableError(error, 'The character could not be created.'), 'info');
@@ -223,8 +223,17 @@ async function handleModalAction(name) {
     const input = document.querySelector('#modal-gallery-name'); const nameValue = input?.value.trim();
     if (!nameValue) return input?.focus();
     if (nameValue.length > MAX_COLLECTION_NAME_LENGTH) { showToast(`Collection names cannot exceed ${MAX_COLLECTION_NAME_LENGTH} characters.`, 'info'); input.focus(); input.select(); return; }
-    if (state.galleries.some((gallery) => gallery.name.toLowerCase() === nameValue.toLowerCase())) { showToast('A collection with that name already exists.', 'info'); return input.focus(); }
-    state.galleries.push({ name: nameValue, characters: [] }); state.activeGallery = nameValue; state.allGalleries = false; resetSelection(); clearFilters(false); state.filterPanelOpen = false; state.sort = 'recent'; state.modal = null; cancelBatchSelection(false); render(); if (await saveLibrary()) showToast('Collection created.', 'success');
+    const destinations = state.preview ? localPreviewGalleries() : state.galleries;
+    if (destinations.some((gallery) => gallery.name.toLowerCase() === nameValue.toLowerCase())) { showToast('A collection with that name already exists.', 'info'); return input.focus(); }
+    const previewSnapshot = leavePreviewLibrary();
+    const created = { name: nameValue, characters: [] };
+    state.galleries.push(created); state.activeGallery = nameValue; state.allGalleries = false; resetSelection(); clearFilters(false); state.filterPanelOpen = false; state.sort = 'recent'; state.modal = null; cancelBatchSelection(false); render();
+    if (await saveLibrary()) showToast('Collection created.', 'success');
+    else if (previewSnapshot) {
+      state.galleries = state.galleries.filter((gallery) => gallery !== created);
+      restorePreviewLibrary(previewSnapshot);
+      render();
+    }
   }
   if (name === 'confirm-rename-gallery') {
     const gallery = getGallery(); const input = document.querySelector('#rename-gallery-name'); const value = input?.value.trim();
@@ -301,10 +310,18 @@ async function handleModalAction(name) {
     const input = document.querySelector('#modal-import-name'); const nameValue = input?.value.trim();
     if (!nameValue || !state.importFolder) return input?.focus();
     if (nameValue.length > MAX_COLLECTION_NAME_LENGTH) { showToast(`Collection names cannot exceed ${MAX_COLLECTION_NAME_LENGTH} characters.`, 'info'); input.focus(); input.select(); return; }
-    if (state.galleries.some((gallery) => gallery.name.toLowerCase() === nameValue.toLowerCase())) { showToast('A collection with that name already exists. Choose a different name to import it as a separate collection.', 'info'); return input.focus(); }
+    const destinations = state.preview ? localPreviewGalleries() : state.galleries;
+    if (destinations.some((gallery) => gallery.name.toLowerCase() === nameValue.toLowerCase())) { showToast('A collection with that name already exists. Choose a different name to import it as a separate collection.', 'info'); return input.focus(); }
     try {
       const imported = await desktop.importGallery(state.importFolder, nameValue);
-      state.galleries.push(imported); state.activeGallery = imported.name; state.allGalleries = false; resetSelection(); clearFilters(false); state.filterPanelOpen = false; state.sort = gallerySortMode(imported); state.modal = null; state.importFolder = null; state.preview = false; cancelBatchSelection(false); render(); if (await saveLibrary()) showToast('Collection imported into the archive.', 'success');
+      const previewSnapshot = leavePreviewLibrary();
+      state.galleries.push(imported); state.activeGallery = imported.name; state.allGalleries = false; resetSelection(); clearFilters(false); state.filterPanelOpen = false; state.sort = gallerySortMode(imported); state.modal = null; state.importFolder = null; cancelBatchSelection(false); render();
+      if (await saveLibrary()) showToast('Collection imported into the archive.', 'success');
+      else if (previewSnapshot) {
+        state.galleries = state.galleries.filter((gallery) => gallery !== imported);
+        restorePreviewLibrary(previewSnapshot);
+        render();
+      }
     } catch (error) { showToast(readableError(error, 'The collection could not be imported.'), 'info'); }
   }
   if (name === 'save-dna') {

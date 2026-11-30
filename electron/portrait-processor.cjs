@@ -218,8 +218,12 @@ async function processPortraitCrop(input, crop, options = {}) {
     offset += sample.length;
   }
   const format = transparent ? 'rgba4444' : 'rgb565';
-  const palette = quantize(samplePixels, 256, transparent ? { format, oneBitAlpha: true } : { format });
-  const transparentIndex = transparent ? palette.findIndex((color) => color[3] === 0) : -1;
+  const palette = quantize(samplePixels, transparent ? 255 : 256, transparent ? { format, oneBitAlpha: true } : { format });
+  let transparentIndex = transparent ? palette.findIndex((color) => color[3] === 0) : -1;
+  if (transparent && transparentIndex < 0) {
+    transparentIndex = palette.length;
+    palette.push([0, 0, 0, 0]);
+  }
   const gif = GIFEncoder();
   index = 0;
   for (const frame of compositedFrames(decodedFrames, sourceFrames, source.width, source.height)) {

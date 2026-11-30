@@ -42,6 +42,7 @@ let gameDock = null;
 let mainWindow = null;
 let mainWindowWebContentsId = null;
 let archiveSaveQueue = Promise.resolve();
+let archiveShuttingDown = false;
 const dataDirectory = () => isDev
   ? path.resolve(testDataDirectory || path.join(projectRoot, 'character_gallery_data'))
   : path.join(app.getPath('userData'), 'character_gallery_data');
@@ -352,6 +353,7 @@ ipcMain.handle('library:load', async () => {
 });
 
 ipcMain.handle('library:save', async (_event, galleries) => {
+  if (archiveShuttingDown) throw new Error('The archive is shutting down. No new saves can be queued.');
   const save = archiveSaveQueue.catch(() => {}).then(() => saveArchive(dataDirectory(), galleries));
   archiveSaveQueue = save;
   return save;
@@ -635,8 +637,13 @@ ipcMain.handle('library:duplicate-character', async (_event, character, duplicat
   duplicateCharacterInArchive(character, duplicateName, dataDirectory(), projectRoot)
 ));
 
-ipcMain.handle('library:open-folder', async (_event, directory) => {
-  await shell.openPath(directory);
+ipcMain.handle('library:open-folder', async () => {
+  const directory = dataDirectory();
+  const details = await fs.stat(directory);
+  if (!details.isDirectory()) throw new Error('The archive location is not a folder.');
+  const error = await shell.openPath(directory);
+  if (error) throw new Error(`The archive folder could not be opened: ${error}`);
+  return true;
 });
 
 ipcMain.handle('window:quit', () => app.quit());
@@ -683,6 +690,7 @@ app.on('before-quit', (event) => {
   event.preventDefault();
   if (portraitPreviewDrainInProgress) return;
   portraitPreviewDrainInProgress = true;
+  archiveShuttingDown = true;
   void cursorlessCapture.destroy().catch((error) => console.error('Cursor-free capture could not shut down:', error));
   gameDock?.destroy();
   for (const window of BrowserWindow.getAllWindows()) {
@@ -692,8 +700,10 @@ app.on('before-quit', (event) => {
       console.error('Failed to destroy a window during shutdown:', error);
     }
   }
-  void portraitPreviews.drain()
-    .catch((error) => console.error('Failed to drain staged portrait previews:', error))
+  void Promise.allSettled([portraitPreviews.drain(), archiveSaveQueue])
+    .then((results) => results.forEach((result, index) => {
+      if (result.status === 'rejected') console.error(index === 0 ? 'Failed to drain staged portrait previews:' : 'The final archive save failed:', result.reason);
+    }))
     .finally(() => {
       portraitPreviewDrainComplete = true;
       app.quit();

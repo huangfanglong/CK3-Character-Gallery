@@ -42,7 +42,19 @@ async function main() {
     assert.equal(capped.galleries[1].name, 'Court');
     assert.match(capped.warning, /120 characters/);
     assert.equal(capped.recoveryFile, null, 'A valid archive is not quarantined over a long name.');
-    console.log('Archive store test passed: fresh setup, corrupt-file recovery, invalid-root recovery, warnings, name capping, and atomic saves.');
+
+    const sharedPrefix = 'N'.repeat(120);
+    const collidingNames = [
+      { name: `${sharedPrefix}a`, characters: [{ id: 'a', name: 'Record A' }] },
+      { name: `${sharedPrefix}b`, characters: [{ id: 'b', name: 'Record B' }] },
+    ];
+    await fs.writeFile(path.join(root, 'galleries.json'), JSON.stringify(collidingNames));
+    const unique = await ensureArchive(root);
+    assert.equal(new Set(unique.galleries.map((gallery) => gallery.name.toLowerCase())).size, 2, 'Name capping cannot merge two collection identities.');
+    assert.ok(unique.galleries.every((gallery) => gallery.name.length <= 120));
+    assert.equal(unique.galleries[0].characters[0].id, 'a');
+    assert.equal(unique.galleries[1].characters[0].id, 'b');
+    console.log('Archive store test passed: fresh setup, corrupt-file recovery, invalid-root recovery, warnings, unique name capping, and atomic saves.');
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

@@ -73,7 +73,7 @@ async function exportGalleryToFolder(gallery, destinationDirectory, options = {}
     const exportedCharacters = [];
     for (const character of gallery.characters) {
       if (!character || typeof character.name !== 'string') continue;
-      const exportId = typeof character.id === 'string' && /^[^\\/]+$/.test(character.id)
+      const exportId = typeof character.id === 'string' && /^[a-zA-Z0-9-]+$/.test(character.id)
         ? character.id
         : crypto.randomUUID();
       const imageDirectory = path.join(stagingDirectory, 'images', exportId);
@@ -150,7 +150,7 @@ async function importGalleryFromFolder(folder, galleryName, destinationDataDirec
       const id = crypto.randomUUID();
       const characterDirectory = path.join(destinationDataDirectory, 'images', id);
       createdDirectories.push(characterDirectory);
-      const sourceId = typeof source.id === 'string' && /^[^\\/]+$/.test(source.id) ? source.id : '';
+      const sourceId = typeof source.id === 'string' && /^[a-zA-Z0-9-]+$/.test(source.id) ? source.id : '';
       const sourceImages = Array.isArray(source.images) && sourceId
         ? source.images.filter((image) => typeof image === 'string').map((image) => path.join(resolvedFolder, 'images', sourceId, path.basename(image)))
         : typeof source.image === 'string' && sourceId

@@ -146,25 +146,39 @@ function createGeneCatalog(sources) {
   return { genes, byName, specialByName, hash: '' };
 }
 
+function stripPersistentComments(text) {
+  let output = '';
+  let quote = false;
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index];
+    if (character === '"') quote = !quote;
+    if (character === '#' && !quote) {
+      while (index < text.length && text[index] !== '\n' && text[index] !== '\r') index++;
+      if (index >= text.length) break;
+      output += text[index];
+      continue;
+    }
+    output += character;
+  }
+  return output;
+}
+
 function genesBody(text) {
   if (typeof text !== 'string' || !text.trim() || text.length > MAX_DNA_LENGTH) throw dnaError('the persistent DNA is empty or too large.');
-  const open = /\bgenes\s*=\s*\{/.exec(text);
+  const source = stripPersistentComments(text);
+  const open = /\bgenes\s*=\s*\{/.exec(source);
   if (!open) throw dnaError('the genes block is missing.');
   let depth = 1;
   let quote = false;
-  for (let i = open.index + open[0].length; i < text.length; i++) {
-    if (!quote && text[i] === '#') {
-      while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
-      continue;
-    }
-    if (text[i] === '"') { quote = !quote; continue; }
+  for (let i = open.index + open[0].length; i < source.length; i++) {
+    if (source[i] === '"') { quote = !quote; continue; }
     if (quote) continue;
-    if (text[i] === '{') {
+    if (source[i] === '{') {
       depth++;
       if (depth > 64) throw dnaError('the genes block is nested too deeply (maximum 64 levels).');
-    } else if (text[i] === '}') {
+    } else if (source[i] === '}') {
       depth--;
-      if (depth === 0) return text.slice(open.index + open[0].length, i);
+      if (depth === 0) return source.slice(open.index + open[0].length, i);
     }
   }
   throw dnaError('the genes block is not closed.');
@@ -173,24 +187,48 @@ function genesBody(text) {
 function parsePersistentDna(text) {
   const body = genesBody(text);
   const entries = new Map();
-  const record = /(?:^|[\s{}])([a-z][a-z0-9_]{0,119})\s*=\s*\{([^{}]*)\}/gi;
-  for (const match of body.matchAll(record)) {
-    const name = match[1].toLowerCase();
+  let index = 0;
+  while (index < body.length) {
+    const whitespace = /^\s+/.exec(body.slice(index));
+    if (whitespace) { index += whitespace[0].length; continue; }
+    const key = /^[a-z][a-z0-9_]{0,119}/i.exec(body.slice(index));
+    if (!key) throw dnaError('the genes block contains an invalid property.');
+    const name = key[0].toLowerCase();
+    index += key[0].length;
+    const beforeEquals = /^\s*/.exec(body.slice(index))[0].length;
+    index += beforeEquals;
+    if (body[index] !== '=') throw dnaError(`${name} has no gene value.`);
+    index += 1;
+    index += /^\s*/.exec(body.slice(index))[0].length;
+    if (body[index] !== '{') throw dnaError(`${name} is not a gene block.`);
+    const open = index++;
+    let depth = 1;
+    let quote = false;
+    while (index < body.length && depth) {
+      if (body[index] === '"') quote = !quote;
+      else if (!quote && body[index] === '{') depth++;
+      else if (!quote && body[index] === '}') depth--;
+      index++;
+    }
+    if (depth) throw dnaError(`${name} has an unclosed gene block.`);
+    const value = body.slice(open + 1, index - 1);
+    if (/[{}]/.test(value)) throw dnaError(`${name} must have exactly four gene values.`);
     if (entries.has(name)) throw dnaError(`${name} occurs more than once.`);
-    const tokens = [...match[2].matchAll(/"([^"\r\n]{0,120})"|(-?\d+(?:\.\d+)?)|([^\s]+)/g)];
+    const tokens = [...value.matchAll(/"([^"\r\n]{0,120})"|(-?\d+(?:\.\d+)?)|([^\s]+)/g)];
     if (tokens.length !== 4) throw dnaError(`${name} must have exactly four gene values.`);
     const parts = tokens.map((part) => part[1] !== undefined ? { template: part[1] } : part[2] !== undefined ? { value: Number(part[2]) } : { invalid: part[3] });
     if (parts.some((part) => part.invalid !== undefined || (part.value !== undefined && (!Number.isInteger(part.value) || part.value < 0 || part.value > 255)))) {
       throw dnaError(`${name} contains an invalid value.`);
     }
     const color = parts.every((part) => part.value !== undefined);
-    const morph = parts.every((part, index) => index % 2 === 0 ? part.template !== undefined : part.value !== undefined);
+    const morph = parts.every((part, partIndex) => partIndex % 2 === 0 ? part.template !== undefined : part.value !== undefined);
     if (!color && !morph) throw dnaError(`${name} is neither a color nor a template gene.`);
     if (entries.size >= MAX_GENES) throw dnaError('the DNA contains too many genes.');
     entries.set(name, { name, color, parts });
   }
   if (entries.size < 20) throw dnaError('the persistent DNA has fewer than 20 valid genes.');
-  const type = /\btype\s*=\s*"?(male|female|boy|girl)\b/i.exec(text.slice(0, /\bgenes\s*=\s*\{/.exec(text).index))?.[1].toLowerCase() || '';
+  const source = stripPersistentComments(text);
+  const type = /\btype\s*=\s*"?(male|female|boy|girl)\b/i.exec(source.slice(0, /\bgenes\s*=\s*\{/.exec(source).index))?.[1].toLowerCase() || '';
   return { entries, type };
 }
 

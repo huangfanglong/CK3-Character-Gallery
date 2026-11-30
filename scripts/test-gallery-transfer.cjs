@@ -133,7 +133,15 @@ async function main() {
     await fs.mkdir(brokenImport, { recursive: true });
     await fs.writeFile(path.join(brokenImport, 'characters.json'), JSON.stringify([{ id: 'missing-character', name: 'Missing Portrait', images: ['0.png'] }]));
     await assert.rejects(() => importGalleryFromFolder(brokenImport, 'Broken Import', path.join(root, 'broken-import-data')), /Could not import portrait/);
-    console.log('Gallery transfer test passed: exact export destinations, parent-folder resolution, safe duplication, metadata, portraits, overwrite protection, and v3 fields round-trip.');
+
+    const traversalImport = path.join(root, 'traversal-import');
+    await fs.mkdir(traversalImport, { recursive: true });
+    const outsidePortrait = path.join(traversalImport, 'outside.png');
+    await fs.writeFile(outsidePortrait, 'must not be imported');
+    await fs.writeFile(path.join(traversalImport, 'characters.json'), JSON.stringify([{ id: '..', name: 'Unsafe ID', images: ['outside.png'] }]));
+    const safeImport = await importGalleryFromFolder(traversalImport, 'Safe Import', path.join(root, 'traversal-import-data'));
+    assert.deepEqual(safeImport.characters[0].images, [], 'A parent-directory portable ID cannot import content from outside the export image directory.');
+    console.log('Gallery transfer test passed: exact export destinations, parent-folder resolution, safe duplication, metadata, portraits, traversal refusal, overwrite protection, and v3 fields round-trip.');
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

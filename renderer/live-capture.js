@@ -785,7 +785,11 @@ async function stopLiveCaptureRecording(capture) {
   }
   if (!capture?.loopProcessor || !capture.encodedFrames) return null;
   try { return await capture.loopProcessor.finalize(); }
-  finally { capture.loopProcessor = null; capture.encoder = null; }
+  finally {
+    capture.loopProcessor = null;
+    capture.encoder?.close();
+    capture.encoder = null;
+  }
 }
 
 function discardLiveCaptureRecording(capture) {

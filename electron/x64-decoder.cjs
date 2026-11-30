@@ -97,13 +97,13 @@ function decodeX64(bytes, start = 0) {
   } else if ([0x80, 0x81, 0x83].includes(opcode)) {
     const decoded = modrm(opcode === 0x80 ? 8 : width);
     result.mnemonic = EXT_GROUP[decoded.extension];
-    result.operands = [decoded.operand, immediate(opcode === 0x81 ? 4 : 1, opcode === 0x83)];
+    result.operands = [decoded.operand, immediate(opcode === 0x81 ? width === 16 ? 2 : 4 : 1, opcode === 0x83)];
   } else if ([0xf6, 0xf7].includes(opcode)) {
     const decoded = modrm(opcode === 0xf6 ? 8 : width);
     result.mnemonic = ['test', null, 'not', 'neg', 'mul', 'imul', 'div', 'idiv'][decoded.extension];
     if (!result.mnemonic) throw new Error(`Unsupported x64 group opcode ${opcode.toString(16)}.`);
     result.operands = [decoded.operand];
-    if (decoded.extension === 0) result.operands.push(immediate(opcode === 0xf6 ? 1 : 4));
+    if (decoded.extension === 0) result.operands.push(immediate(opcode === 0xf6 ? 1 : width === 16 ? 2 : 4));
   } else if ([0xfe, 0xff].includes(opcode)) {
     const decoded = modrm(opcode === 0xfe ? 8 : 64);
     result.mnemonic = opcode === 0xfe ? ['inc', 'dec'][decoded.extension] : ['inc', 'dec', 'call', 'callf', 'jmp', 'jmpf', 'push'][decoded.extension];
@@ -114,7 +114,7 @@ function decodeX64(bytes, start = 0) {
     const decoded = modrm(opcode === 0xc6 ? 8 : width);
     if (decoded.extension !== 0) throw new Error('Invalid x64 mov instruction.');
     result.mnemonic = 'mov';
-    result.operands = [decoded.operand, immediate(opcode === 0xc6 ? 1 : 4)];
+    result.operands = [decoded.operand, immediate(opcode === 0xc6 ? 1 : width === 16 ? 2 : 4)];
   } else if (opcode >= 0x50 && opcode <= 0x5f) {
     result.mnemonic = opcode < 0x58 ? 'push' : 'pop';
     result.operands = [{ kind: 'reg', name: register(opcode & 7, Boolean(rex & 1), 64) }];
@@ -128,15 +128,15 @@ function decodeX64(bytes, start = 0) {
   else if (opcode === 0xeb) branch('jmp', 1);
   else if ([0x05, 0x0d, 0x25, 0x2d, 0x35, 0x3d].includes(opcode)) {
     result.mnemonic = { 0x05: 'add', 0x0d: 'or', 0x25: 'and', 0x2d: 'sub', 0x35: 'xor', 0x3d: 'cmp' }[opcode];
-    result.operands = [{ kind: 'reg', name: register(0, false, width) }, immediate(4)];
+    result.operands = [{ kind: 'reg', name: register(0, false, width) }, immediate(width === 16 ? 2 : 4)];
   } else if ([0x3c, 0xa8, 0xa9].includes(opcode)) {
     result.mnemonic = opcode === 0x3c ? 'cmp' : 'test';
-    result.operands = [{ kind: 'reg', name: opcode === 0x3c ? 'al' : 'eax' }, immediate(opcode === 0xa9 ? 4 : 1)];
+    result.operands = [{ kind: 'reg', name: register(0, false, opcode === 0xa9 ? width : 8) }, immediate(opcode === 0xa9 ? width === 16 ? 2 : 4 : 1)];
   } else if ([0xc2, 0xc3].includes(opcode)) {
     result.mnemonic = 'ret';
     if (opcode === 0xc2) immediate(2);
   } else if ([0x90, 0xcc, 0xc9, 0x9c, 0x9d].includes(opcode)) result.mnemonic = { 0x90: 'nop', 0xcc: 'int3', 0xc9: 'leave', 0x9c: 'pushfq', 0x9d: 'popfq' }[opcode];
-  else if (opcode === 0x68) { result.mnemonic = 'push'; result.operands = [immediate(4)]; }
+  else if (opcode === 0x68) { result.mnemonic = 'push'; result.operands = [immediate(width === 16 ? 2 : 4)]; }
   else if (opcode === 0x6a) { result.mnemonic = 'push'; result.operands = [immediate(1, true)]; }
   else if (opcode === 0x0f) {
     const second = take();

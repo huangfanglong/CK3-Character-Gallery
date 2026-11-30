@@ -1,17 +1,23 @@
 async function duplicateSelectedCharacter() {
+  const gallery = getGallery();
   const character = getActiveCharacter();
-  if (!character) return showToast('Select a character before duplicating it.', 'info');
+  if (!gallery || !character) return showToast('Select a character before duplicating it.', 'info');
   if (!desktop?.duplicateCharacter) return showToast('Character duplication is unavailable.', 'info');
   try {
     const duplicate = await desktop.duplicateCharacter(character, `${character.name} (Copy)`);
-    getGallery().characters.push(duplicate);
-    resetSelection(duplicate.id);
+    if (!state.galleries.includes(gallery)) {
+      await cleanupUnusedPortraits(duplicate.images || []);
+      throw new Error('The source collection no longer exists. The duplicated portrait files were removed.');
+    }
+    gallery.characters.push(duplicate);
+    const selectDuplicate = !state.allGalleries && state.activeGallery === gallery.name && state.activeId === character.id;
+    if (selectDuplicate) resetSelection(duplicate.id);
     state.modal = null;
     render();
-    if (await saveLibrary()) showToast('Character record duplicated.', 'success');
+    if (await saveLibrary()) showToast(`Character record duplicated in ${gallery.name}.`, 'success');
     else {
-      getGallery().characters = getGallery().characters.filter((item) => item.id !== duplicate.id);
-      resetSelection(character.id);
+      gallery.characters = gallery.characters.filter((item) => item.id !== duplicate.id);
+      if (selectDuplicate) resetSelection(character.id);
       state.imageUrls.delete(duplicate.id);
       render();
       await cleanupUnusedPortraits(duplicate.images);

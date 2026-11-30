@@ -90,14 +90,35 @@ async function main() {
   let commandId = 0;
   const command = (method, params = {}) => new Promise((resolve, reject) => {
     const id = ++commandId;
-    const onMessage = (event) => {
-      const payload = JSON.parse(event.data);
-      if (payload.id !== id) return;
+    let settled = false;
+    const timeout = setTimeout(() => finish(new Error(`Timed out during Electron DevTools command ${method}.`)), 15_000);
+    const cleanupCommand = () => {
+      clearTimeout(timeout);
       socket.removeEventListener('message', onMessage);
-      payload.error ? reject(new Error(payload.error.message)) : resolve(payload.result);
+      socket.removeEventListener('error', onError);
+      socket.removeEventListener('close', onClose);
     };
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      cleanupCommand();
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const onMessage = (event) => {
+      let payload;
+      try { payload = JSON.parse(event.data); }
+      catch (error) { finish(error); return; }
+      if (payload.id !== id) return;
+      payload.error ? finish(new Error(payload.error.message)) : finish(null, payload.result);
+    };
+    const onError = () => finish(new Error(`The Electron DevTools socket failed during ${method}.`));
+    const onClose = () => finish(new Error(`The Electron DevTools socket closed during ${method}.`));
     socket.addEventListener('message', onMessage);
-    socket.send(JSON.stringify({ id, method, params }));
+    socket.addEventListener('error', onError);
+    socket.addEventListener('close', onClose);
+    try { socket.send(JSON.stringify({ id, method, params })); }
+    catch (error) { finish(error); }
   });
   const evaluate = async (expression) => {
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -156,6 +177,27 @@ async function main() {
   if (!loadedArchive.warning?.includes('recovery copy')) throw new Error('Corrupted archive recovery warning was not returned to the renderer.');
   const recoveryWarning = await evaluate("state.startupWarning || document.querySelector('.archive-warning')?.textContent || ''");
   if (!recoveryWarning.includes('recovery copy')) throw new Error(`Corrupted archive recovery warning was not surfaced (warning: ${recoveryWarning || 'none'}).`);
+  const previewImportFolder = path.join(smokeDataDirectory, 'import-fixture');
+  fs.mkdirSync(previewImportFolder, { recursive: true });
+  fs.writeFileSync(path.join(previewImportFolder, 'characters.json'), JSON.stringify([{ id: 'imported-fixture', name: 'Imported Record', images: [], dna: '', tags: [] }]));
+  fs.writeFileSync(path.join(previewImportFolder, 'gallery.json'), JSON.stringify({ formatVersion: 3, name: 'Imported First Run' }));
+  const firstRunWrites = JSON.parse(await evaluate(`(async()=>{
+    const wait=async(text)=>{const deadline=Date.now()+5000;while(!document.querySelector('.toast.success')?.textContent.includes(text)){if(Date.now()>=deadline)throw new Error('Timed out waiting for '+text);await new Promise(resolve=>setTimeout(resolve,25));}};
+    const results={};
+    showCharacterModal();document.querySelector('#modal-name').value='First Run Record';document.querySelector('[data-action=create-character]').click();await wait('Record created');
+    results.created={preview:state.preview,names:state.galleries.map(gallery=>gallery.name),records:state.galleries.map(gallery=>gallery.characters.map(character=>character.name)),active:state.activeGallery};
+    const preview=()=>{state.previewArchive=[{name:'Default',characters:[]},{name:'Empty Keep',characters:[]}];state.galleries=[{name:window.demoLibrary.name,characters:window.demoLibrary.characters.map(character=>({...character,images:[]}))}];state.preview=true;state.activeGallery=window.demoLibrary.name;resetSelection();render();};
+    preview();showGalleryModal();document.querySelector('#modal-gallery-name').value='First Collection';document.querySelector('[data-action=create-gallery]').click();await wait('Collection created');
+    results.collection={preview:state.preview,names:state.galleries.map(gallery=>gallery.name)};
+    preview();showImportModal(${JSON.stringify(previewImportFolder)},'Imported First Run');document.querySelector('[data-action=create-import]').click();await wait('Collection imported');
+    results.imported={preview:state.preview,names:state.galleries.map(gallery=>gallery.name),records:state.galleries.map(gallery=>gallery.characters.map(character=>character.name))};
+    results.saved=(await window.galleryDesktop.load()).galleries.map(gallery=>({name:gallery.name,records:gallery.characters.map(character=>character.name)}));
+    return JSON.stringify(results);
+  })()`));
+  if (firstRunWrites.created.preview || firstRunWrites.created.names.join(',') !== 'Default' || firstRunWrites.created.records.flat().join(',') !== 'First Run Record') throw new Error(`First character creation did not leave preview cleanly (${JSON.stringify(firstRunWrites.created)}).`);
+  if (firstRunWrites.collection.names.join(',') !== 'Default,Empty Keep,First Collection') throw new Error(`First collection creation discarded real empty collections or imported demo data (${JSON.stringify(firstRunWrites.collection)}).`);
+  if (firstRunWrites.imported.names.join(',') !== 'Default,Empty Keep,Imported First Run' || firstRunWrites.imported.records.flat().includes('Demo')) throw new Error(`First import did not use the real empty archive (${JSON.stringify(firstRunWrites.imported)}).`);
+  if (firstRunWrites.saved.map((gallery) => gallery.name).join(',') !== 'Default,Empty Keep,Imported First Run' || firstRunWrites.saved.some((gallery) => gallery.name === 'The Court of Oddities')) throw new Error(`Preview writes persisted the wrong archive (${JSON.stringify(firstRunWrites.saved)}).`);
   await evaluate('state.preview=false');
   const storedFavorites = JSON.parse(await evaluate(`(()=>{const key='ck3-favorites';const original=localStorage.getItem(key);let result;try{localStorage.setItem(key,'{ malformed');const malformed=[...readStoredFavorites()];localStorage.setItem(key,JSON.stringify(['kept',17,null,false,'also-kept']));const mixed=[...readStoredFavorites()];result={malformed,mixed};}finally{if(original===null)localStorage.removeItem(key);else localStorage.setItem(key,original);}return JSON.stringify({...result,restored:localStorage.getItem(key)===original});})()`));
   if (storedFavorites.malformed.length || storedFavorites.mixed.join(',') !== 'kept,also-kept' || !storedFavorites.restored) throw new Error(`Stored favorites were not parsed defensively (${JSON.stringify(storedFavorites)}).`);
@@ -176,6 +218,17 @@ async function main() {
   if (!emptyInspector.sidebarImport.includes('Import collection')) throw new Error('Sidebar retained the inconsistent Import gallery label.');
   await evaluate("(()=>{state.preview=false;state.galleries=[{name:'Smoke Archive',characters:[{id:'smoke-base-a',name:'Smoke Base A',title:'',images:[],dna:'base dna',tags:['base'],created:1,modified:1},{id:'smoke-base-b',name:'Smoke Base B',title:'',images:[],dna:'',tags:['base'],created:2,modified:2}]}];state.activeGallery='Smoke Archive';state.activeId=null;state.focusContext='character';state.selectedVariantIndex=null;state.query='';clearFilters(false);state.filterPanelOpen=false;state.sort='recent';state.view='cards';saveLibrary=async()=>{window.__smokeSaveCount=(window.__smokeSaveCount||0)+1;return true;};render();})()");
   if ((await evaluate("document.querySelector('.archive-heading h1')?.textContent")) !== 'Smoke Archive') throw new Error('Archive heading did not show the active collection name.');
+  const selectShownState = JSON.parse(await evaluate(`(()=>{
+    const gallery=getGallery();const original=gallery.characters;
+    gallery.characters=Array.from({length:120},(_,index)=>({id:'select-'+index,name:(index%2?'Other ':'Match ')+index,images:[],dna:'',tags:[],created:index,modified:index}));
+    state.sort='custom';state.query='Match';state.visibleLimit=48;startBatchSelection();selectAllVisibleCharacters();
+    const selected=[...state.selectedCharacterIds];const rendered=[...document.querySelectorAll('.character-card')].map(card=>card.dataset.characterId);
+    const first={count:selected.length,allRendered:selected.every(id=>rendered.includes(id)),rendered:rendered.length};
+    selectAllVisibleCharacters();const cleared=state.selectedCharacterIds.size;
+    gallery.characters=original;state.query='';state.visibleLimit=48;cancelBatchSelection(false);render();
+    return JSON.stringify({first,cleared});
+  })()`));
+  if (selectShownState.first.count !== 48 || selectShownState.first.rendered !== 48 || !selectShownState.first.allRendered || selectShownState.cleared !== 0) throw new Error(`Select shown did not stay within the rendered filtered page or toggle off (${JSON.stringify(selectShownState)}).`);
   const inlineEditorState = JSON.parse(await evaluate("(()=>{document.querySelector('[data-action=edit-gallery-title]').click();const input=document.querySelector('#gallery-name-input');return JSON.stringify({present:Boolean(input),focused:document.activeElement===input,value:input?.value,caretAtEnd:input?.selectionStart===input.value.length&&input?.selectionEnd===input.value.length,hint:document.querySelector('#gallery-rename-hint')?.textContent,modal:Boolean(state.modal)});})()"));
   if (!inlineEditorState.present || !inlineEditorState.focused || inlineEditorState.value !== 'Smoke Archive' || !inlineEditorState.caretAtEnd || !inlineEditorState.hint.includes('click elsewhere') || inlineEditorState.modal) throw new Error(`Collection heading did not open a seamless caret-only inline editor (${JSON.stringify(inlineEditorState)}).`);
   const inlineEditorStyle = JSON.parse(await evaluate("(()=>{const style=getComputedStyle(document.querySelector('#gallery-name-input'));return JSON.stringify({background:style.backgroundColor,border:style.borderTopWidth,padding:style.padding,shadow:style.boxShadow,cursor:style.cursor});})()"));
@@ -803,7 +856,7 @@ async function main() {
   const appendRollback = JSON.parse(await evaluate("(async()=>{const character={id:'smoke-append-rollback',name:'Rollback portrait'};getGallery().characters.push(character);const previousSave=saveLibrary;saveLibrary=async()=>false;const saved=await appendPortrait(character,{path:state.dataDirectory+'/images/smoke-append-rollback/missing.webm',url:'file:///missing.webm'},'unused',true);saveLibrary=previousSave;getGallery().characters=getGallery().characters.filter(item=>item!==character);return JSON.stringify({saved,images:Object.hasOwn(character,'images'),variants:Object.hasOwn(character,'variants'),modified:Object.hasOwn(character,'modified'),cover:Object.hasOwn(character,'coverIndex'),imageUrl:Object.hasOwn(character,'_imageUrl'),mapped:state.imageUrls.has(character.id)})})()"));
   if (appendRollback.saved || appendRollback.images || appendRollback.variants || appendRollback.modified || appendRollback.cover || appendRollback.imageUrl || appendRollback.mapped) throw new Error(`Failed portrait append did not restore the exact character state (${JSON.stringify(appendRollback)}).`);
   await evaluate("showManageModal();document.querySelector('[data-action=capture-live-portrait]').click()");
-  await evaluate("new Promise((resolve)=>{const until=()=>state.captureSession?.phase==='loading'?setTimeout(until,25):resolve();until();})");
+  await evaluate("new Promise((resolve,reject)=>{const deadline=Date.now()+5000;const until=()=>{if(state.captureSession?.phase!=='loading')return resolve();if(Date.now()>=deadline)return reject(new Error('Live capture source loading timed out.'));setTimeout(until,25);};until();})");
   const captureModalState = JSON.parse(await evaluate("JSON.stringify({open:Boolean(document.querySelector('.capture-modal')),eyebrow:document.querySelector('.capture-modal .eyebrow')?.textContent,session:Boolean(state.captureSession),shortcut:document.querySelector('#capture-shortcut')?.value,options:document.querySelectorAll('#capture-shortcut option').length,sources:state.captureSession?.sources.length||0,empty:document.querySelector('#capture-status')?.textContent.includes('No visible Crusader Kings III window')})"));
   if (!captureModalState.open || captureModalState.eyebrow !== 'LIVE CK3 PORTRAIT' || !captureModalState.session || captureModalState.shortcut !== 'CommandOrControl+Alt+G' || captureModalState.options !== 4 || (!captureModalState.empty && !captureModalState.sources)) throw new Error(`Live CK3 capture modal did not present a valid source-selection state (${JSON.stringify(captureModalState)}).`);
   await evaluate("const shortcut=document.querySelector('#capture-shortcut');shortcut.value='CommandOrControl+Shift+R';shortcut.dispatchEvent(new Event('change',{bubbles:true}));");
@@ -949,14 +1002,14 @@ async function main() {
   if (!(await evaluate("(async()=>{const prior=state.modal;let resolve;const pending=runPortraitSourceRequest(()=>new Promise(done=>{resolve=done}));state.modal='<div class=modal-backdrop></div>';await Promise.resolve();resolve({sourceId:'stale-source'});const result=await pending;const preserved=state.modal==='<div class=modal-backdrop></div>';state.modal=prior;render('modal');return result===undefined&&preserved})()"))) throw new Error('A stale portrait request replaced a newer modal workflow.');
   const portraitLoading = JSON.parse(await evaluate(`(async()=>{
     const originalRender=render;const originalVisibleCharacters=visibleCharacters;const originalPromiseAll=Promise.all;
-    let pathBatches=0;let filterPasses=0;
+    let pathBatches=0;let filterPasses=0;let finishDeleted;let delayNextSingle=false;
     try{
       const characters=Array.from({length:96},(_,index)=>({id:\`url-\${index}\`,name:\`URL Character \${index}\`,title:'',images:[\`portrait-\${index}.png\`],dna:'',note:'',tags:[],created:index,modified:index,coverIndex:0}));
       state.galleries=[{name:'URL Loading Archive',characters}];state.activeGallery='URL Loading Archive';state.allGalleries=false;
       state.query='';state.filters={dna:'all',favorites:false,tags:new Set()};state.sort='custom';state.view='cards';state.visibleLimit=48;
       state.activeId=null;state.focusContext='collection';state.selectedVariantIndex=null;state.comparisonIds=[];state.comparisonExpanded=false;state.modal=null;state.imageUrls=new Map();
       render=()=>{};
-      Promise.all=function(values){const input=Array.from(values);if(input.length===1)pathBatches+=1;return originalPromiseAll.call(Promise,input);};
+      Promise.all=function(values){const input=Array.from(values);if(input.length===1){pathBatches+=1;if(delayNextSingle){delayNextSingle=false;return new Promise((resolve,reject)=>{finishDeleted=()=>originalPromiseAll.call(Promise,input).then(resolve,reject);});}}return originalPromiseAll.call(Promise,input);};
       const first=updateImageUrls(characters);const duplicate=updateImageUrls(characters);await originalPromiseAll.call(Promise,[first,duplicate]);
       const initial={pathBatches,cached:state.imageUrls.size};
       state.visibleLimit=96;await updateImageUrls(characters);const expanded=state.imageUrls.size;
@@ -966,7 +1019,16 @@ async function main() {
       await new Promise(resolve=>setTimeout(resolve,0));render=originalRender;
       visibleCharacters=function(...args){filterPasses+=1;return originalVisibleCharacters.apply(this,args);};
       render();const fullRenderPasses=filterPasses;
-      return JSON.stringify({initial,expanded,replacement,quickLook,fullRenderPasses});
+      render=()=>{};state.activeId=null;state.focusContext='collection';state.imageUrls=new Map();
+      state.galleries.push({name:'Outside Comparison',characters:[{id:'outside-view',name:'Outside View',images:['outside.png'],dna:'',tags:[],created:1,modified:1}]});
+      state.comparisonIds=['outside-view'];await updateImageUrls(characters);
+      const comparison=state.imageUrls.get('outside-view')?.[0]||'';
+      state.galleries[1].characters.push({id:'deleted-inflight',name:'Deleted In Flight',images:['deleting.png'],dna:'',tags:[],created:2,modified:2});
+      state.comparisonIds=['deleted-inflight'];delayNextSingle=true;const outstanding=updateImageUrls(characters);
+      state.galleries[1].characters=state.galleries[1].characters.filter(character=>character.id!=='deleted-inflight');state.comparisonIds=[];
+      finishDeleted();await outstanding;
+      const deletedDropped=!state.imageUrls.has('deleted-inflight');
+      return JSON.stringify({initial,expanded,replacement,quickLook,fullRenderPasses,comparison,deletedDropped});
     }finally{render=originalRender;visibleCharacters=originalVisibleCharacters;Promise.all=originalPromiseAll;}
   })()`));
   if (portraitLoading.initial.pathBatches !== 48 || portraitLoading.initial.cached !== 48) throw new Error(`Portrait loading exceeded the render window or duplicated in-flight requests (${JSON.stringify(portraitLoading)}).`);
@@ -974,6 +1036,8 @@ async function main() {
   if (!portraitLoading.replacement.endsWith('/replacement.png')) throw new Error(`Same-length portrait replacement retained a stale URL (${JSON.stringify(portraitLoading)}).`);
   if (portraitLoading.quickLook.cached !== 49 || !portraitLoading.quickLook.active) throw new Error(`Off-screen Quick Look did not retain its required portrait URL (${JSON.stringify(portraitLoading)}).`);
   if (portraitLoading.fullRenderPasses !== 1) throw new Error(`Quick Look repeated the full filter-and-sort pass (${portraitLoading.fullRenderPasses} passes).`);
+  if (!portraitLoading.comparison.endsWith('/outside.png')) throw new Error(`A comparison portrait outside the current collection was dropped (${JSON.stringify(portraitLoading)}).`);
+  if (!portraitLoading.deletedDropped) throw new Error('A deleted character’s late portrait URL was inserted after deletion.');
   console.log(`Renderer smoke test passed: archive, combinable filters, animated sorting, Ctrl-click selection, list portrait previews, stable selection scrolling, custom ordering, favorites, variants, character appearance, clipboard DNA and DNA-only creation, DNA undo/redo, static and animated GIF cropping, themed scrollbars, clipboard creation, batch deletion, collection context menus and ordering, focused deletion, inspector, notes, menus, shortcuts, search, resizing, a 750-record render in ${renderBenchmark.duration}ms, a scoped selection update in ${renderBenchmark.selectionDuration}ms, and a scoped modal update in ${renderBenchmark.modalDuration}ms.`);
   socket.close();
   cleanup();

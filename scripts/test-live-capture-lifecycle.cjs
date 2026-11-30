@@ -95,7 +95,7 @@ function createHarness() {
   };
   vm.createContext(context);
   const source = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'live-capture.js'), 'utf8');
-  vm.runInContext(`${source}; globalThis.showLiveCaptureModalForTest = showLiveCaptureModal; globalThis.selectLiveCaptureSourceForTest = selectLiveCaptureSource; globalThis.startLiveCaptureRecordingForTest = startLiveCaptureRecording; globalThis.toggleLiveCaptureForTest = toggleLiveCapture; globalThis.finishLiveCaptureForTest = finishLiveCapture; globalThis.completeLiveCaptureDecisionForTest = completeLiveCaptureDecision; globalThis.cleanupLiveCapturePreviewForTest = cleanupLiveCapturePreview; globalThis.setLiveCaptureLoopSearchSecondsForTest = setLiveCaptureLoopSearchSeconds; globalThis.liveCaptureMatchingStatusForTest = liveCaptureMatchingStatus; globalThis.startDockLiveCaptureForTest = startDockLiveCapture; globalThis.updateDockCaptureCropForTest = updateDockCaptureCrop; globalThis.resetDockCaptureCropForTest = resetDockCaptureCrop; globalThis.startDockCursorlessCaptureForTest = startDockCursorlessCapture; globalThis.stopDockCursorlessCaptureForTest = stopDockCursorlessCapture; globalThis.drawDockCursorlessSnapshotForTest = drawDockCursorlessSnapshot; globalThis.drawLiveCaptureFrameForTest = drawLiveCaptureFrame;`, context);
+  vm.runInContext(`${source}; globalThis.showLiveCaptureModalForTest = showLiveCaptureModal; globalThis.selectLiveCaptureSourceForTest = selectLiveCaptureSource; globalThis.startLiveCaptureRecordingForTest = startLiveCaptureRecording; globalThis.toggleLiveCaptureForTest = toggleLiveCapture; globalThis.finishLiveCaptureForTest = finishLiveCapture; globalThis.stopLiveCaptureRecordingForTest = stopLiveCaptureRecording; globalThis.completeLiveCaptureDecisionForTest = completeLiveCaptureDecision; globalThis.cleanupLiveCapturePreviewForTest = cleanupLiveCapturePreview; globalThis.setLiveCaptureLoopSearchSecondsForTest = setLiveCaptureLoopSearchSeconds; globalThis.liveCaptureMatchingStatusForTest = liveCaptureMatchingStatus; globalThis.startDockLiveCaptureForTest = startDockLiveCapture; globalThis.updateDockCaptureCropForTest = updateDockCaptureCrop; globalThis.resetDockCaptureCropForTest = resetDockCaptureCrop; globalThis.startDockCursorlessCaptureForTest = startDockCursorlessCapture; globalThis.stopDockCursorlessCaptureForTest = stopDockCursorlessCapture; globalThis.drawDockCursorlessSnapshotForTest = drawDockCursorlessSnapshot; globalThis.drawLiveCaptureFrameForTest = drawLiveCaptureFrame;`, context);
   return { cancelledAnimationFrames, clearedIntervals, completions, context, finishCalls, intervals, releases, statuses, timeouts };
 }
 
@@ -197,6 +197,16 @@ async function main() {
   assert.equal(completions.at(-1).sessionId, 'recording-progress');
   assert.equal(completions.at(-1).outcome.state, 'saved');
   assert.equal(context.state.captureSession, null);
+
+  const failedFinalise = captureSession();
+  failedFinalise.encodedFrames = 1;
+  let failedFinaliseClosed = 0;
+  failedFinalise.encoder = { close() { failedFinaliseClosed += 1; } };
+  failedFinalise.loopProcessor = { finalize: async () => { throw new Error('Synthetic loop finalisation failure'); } };
+  await assert.rejects(context.stopLiveCaptureRecordingForTest(failedFinalise), /Synthetic loop finalisation failure/);
+  assert.equal(failedFinaliseClosed, 1, 'A rejected loop finalisation still closes the native encoder.');
+  assert.equal(failedFinalise.encoder, null);
+  assert.equal(failedFinalise.loopProcessor, null);
 
   const encoderStartup = deferred();
   context.createLiveCaptureEncoder = () => encoderStartup.promise;

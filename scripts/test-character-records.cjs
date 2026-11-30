@@ -22,6 +22,11 @@ const context = {
 context.getGallery = () => context.state.galleries.find((gallery) => gallery.name === context.state.activeGallery) || context.state.galleries[0];
 context.saveLibrary = async () => context.saveResult;
 vm.createContext(context);
+const stateSource = fs.readFileSync(require.resolve('../renderer/state.js'), 'utf8');
+vm.runInContext(stateSource.slice(
+  stateSource.indexOf('function localPreviewGalleries()'),
+  stateSource.indexOf('function hasMaximumPortraits'),
+), context);
 vm.runInContext(fs.readFileSync(require.resolve('../renderer/character-records.js'), 'utf8'), context);
 
 (async () => {
@@ -60,14 +65,72 @@ vm.runInContext(fs.readFileSync(require.resolve('../renderer/character-records.j
   context.saveResult = false;
   await assert.rejects(() => context.removeCreatedCharacter({ characterId: restored.character.id, galleryName: 'Court', expectedModified: restored.character.modified }), /could not be saved/);
   assert.equal(context.state.galleries[0].characters[0].id, restored.character.id, 'A failed undo restores the record.');
+  context.saveResult = true;
   context.state.preview = true;
+  context.state.previewArchive = [{ name: 'Default', characters: [] }, { name: 'Empty Sidecasts', characters: [] }];
   context.state.galleries = [{ name: 'Preview', characters: [{ id: 'demo', name: 'Demo' }] }];
+  context.state.activeGallery = 'Preview';
+  const firstPreview = await context.createCharacterRecord({ name: 'First real character', select: true });
+  assert.equal(context.state.preview, false);
+  assert.deepEqual(context.state.galleries.map((gallery) => gallery.name), ['Default', 'Empty Sidecasts'], 'First creation preserves every real empty collection.');
+  assert.equal(context.state.galleries.flatMap((gallery) => gallery.characters).some((character) => character.id === 'demo'), false, 'Demo records never enter the real archive.');
+  assert.equal(firstPreview.galleryName, 'Default');
+  assert.equal(context.state.activeGallery, 'Default');
+
+  context.state.preview = true;
+  context.state.previewArchive = [{ name: 'Default', characters: [] }, { name: 'Still Empty', characters: [] }];
+  context.state.galleries = [{ name: 'Preview', characters: [{ id: 'demo', name: 'Demo' }] }];
+  context.state.activeGallery = 'Preview';
   const previewGalleries = context.state.galleries;
-  await assert.rejects(() => context.createCharacterRecord({ name: 'Unsaved preview', galleryName: 'Default', select: false }), /could not be saved/);
+  const previewArchive = context.state.previewArchive;
+  context.saveResult = false;
+  await assert.rejects(() => context.createCharacterRecord({ name: 'Unsaved preview', select: false }), /could not be saved/);
   assert.equal(context.state.preview, true);
   assert.equal(context.state.galleries, previewGalleries, 'A failed first quick-add restores the preview library.');
+  assert.equal(context.state.previewArchive, previewArchive);
+  assert.equal(previewArchive[0].characters.length, 0, 'A failed first save does not leave a record in the real collection.');
   context.state.preview = false;
+  context.state.previewArchive = null;
   context.state.galleries = [{ name: 'Court', characters: [] }];
   context.saveResult = true;
-  console.log('Character record tests passed: shared creation, unique names, safe destinations, rollback, and guarded undo.');
+
+  const raceSource = { name: 'Race Source', characters: [{ id: 'race-source', name: 'Race Source', images: [], dna: '', tags: [], created: 1, modified: 1 }] };
+  const raceTarget = { name: 'Race Target', characters: [] };
+  context.state.galleries = [raceSource, raceTarget];
+  context.state.activeGallery = raceSource.name;
+  context.state.activeId = 'race-source';
+  context.state.preview = false;
+  context.resolveDuplicate = null;
+  context.desktop = {
+    duplicateCharacter: () => new Promise((resolve) => { context.resolveDuplicate = resolve; }),
+    save: async () => context.saveResult,
+    deleteImage: async () => true,
+  };
+  context.syncGameDockLibrary = () => {};
+  context.readableError = (error, fallback) => error?.message || fallback;
+  context.getActiveCharacter = () => context.getGallery()?.characters.find((character) => character.id === context.state.activeId) || null;
+  vm.runInContext(fs.readFileSync(require.resolve('../renderer/persistence.js'), 'utf8'), context);
+  const switching = context.duplicateSelectedCharacter();
+  assert.equal(typeof context.resolveDuplicate, 'function');
+  context.state.activeGallery = raceTarget.name;
+  context.resetSelection();
+  context.resolveDuplicate({ id: 'race-switch-copy', name: 'Race Source (Copy)', images: [], dna: '', tags: [], created: 2, modified: 2 });
+  await switching;
+  assert.equal(raceSource.characters.some((character) => character.id === 'race-switch-copy'), true, 'A delayed duplicate is filed in its original collection.');
+  assert.equal(raceTarget.characters.length, 0);
+  assert.equal(context.state.activeGallery, raceTarget.name);
+  assert.equal(context.state.activeId, null, 'Duplication completion does not steal a newer collection selection.');
+
+  raceSource.characters = raceSource.characters.filter((character) => character.id === 'race-source');
+  context.state.activeGallery = raceSource.name;
+  context.resetSelection('race-source');
+  const deleting = context.duplicateSelectedCharacter();
+  assert.equal(typeof context.resolveDuplicate, 'function');
+  context.state.galleries = [raceTarget];
+  context.state.activeGallery = raceTarget.name;
+  context.resetSelection();
+  context.resolveDuplicate({ id: 'race-delete-copy', name: 'Race Source (Copy)', images: [], dna: '', tags: [], created: 3, modified: 3 });
+  await deleting;
+  assert.equal(raceTarget.characters.length, 0, 'A duplicate whose source was deleted is not filed into the current collection.');
+  console.log('Character record tests passed: shared creation, preview safety, rollback, guarded undo, and deferred duplication isolation.');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

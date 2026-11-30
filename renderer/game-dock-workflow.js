@@ -5,9 +5,12 @@ let dockActiveCreate = null;
 function publishDockState(patch = {}) {
   const workflow = dockWorkflow;
   const character = workflow ? characterForPortraitTarget(workflow) : null;
+  const collections = (state.preview ? localPreviewGalleries() : state.galleries).map((gallery) => gallery.name);
+  const preferred = workflow?.galleryName || state.gameDockPreferences?.collection;
+  const collection = collections.includes(preferred) ? preferred : collections.includes(state.activeGallery) ? state.activeGallery : collections[0] || '';
   const statePatch = {
-    collections: state.preview ? ['Default'] : state.galleries.map((gallery) => gallery.name),
-    collection: workflow?.galleryName || state.gameDockPreferences?.collection || (state.preview ? 'Default' : state.activeGallery),
+    collections,
+    collection,
     draftId: workflow?.draftId || null,
     characterId: workflow?.characterId || null,
     characterName: character?.name || workflow?.name || '',
@@ -66,7 +69,6 @@ function waitForDockCreation(value, operation) {
 }
 
 async function createFromDock(command) {
-  if (state.modal || state.cropSession || state.captureSession) throw dockBusyError();
   const { draftId, dna, collection, gameHwnd } = command.payload;
   if (!draftId || !isValidCk3Dna(dna)) throw new Error('Copy valid CK3 DNA before creating this record.');
   const workflow = dockWorkflow?.draftId === draftId ? dockWorkflow : { draftId, characterId: null, creationPromise: null, lastCommand: null };
@@ -75,6 +77,7 @@ async function createFromDock(command) {
   dockActiveCreate = operation;
   workflow.lastCommand = command;
   try {
+    if (state.modal || state.cropSession || state.captureSession) throw dockBusyError();
     let character = dockWorkflowCharacter(workflow);
     if (!character) {
       if (!workflow.creationPromise) {
@@ -337,7 +340,7 @@ function showGameDockHelp() {
 
 function syncGameDockLibrary() {
   if (!desktop?.syncGameDockLibrary) return;
-  const collections = state.preview ? [{ name: 'Default' }] : state.galleries.map((gallery) => ({ name: gallery.name }));
+  const collections = state.preview ? localPreviewGalleries().map((gallery) => ({ name: gallery.name })) : state.galleries.map((gallery) => ({ name: gallery.name }));
   void desktop.syncGameDockLibrary(collections).catch(() => {});
 }
 
