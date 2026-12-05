@@ -290,6 +290,64 @@ async function main() {
   await evaluate("state.livingContact=false;const character=getGallery().characters[0];character.images=[];state.imageUrls.set(character.id,[]);render()");
   const boundedRenderState = JSON.parse(await evaluate("(async()=>{const gallery=getGallery();window.__opticalOriginalCharacters=gallery.characters;gallery.characters=Array.from({length:60},(_,index)=>({id:'optical-'+index,name:'Optical '+index,images:[],dna:'',tags:[],created:index,modified:index}));state.visibleLimit=48;state.view='cards';render();const initial=document.querySelectorAll('.character-card').length;const manualControl=Boolean(document.querySelector('[data-action=show-more]'));const sentinel=document.querySelector('[data-load-more]');sentinel?.scrollIntoView({block:'end',behavior:'instant'});for(let attempt=0;attempt<40&&document.querySelectorAll('.character-card').length<60;attempt+=1)await new Promise(resolve=>setTimeout(resolve,50));const expanded=document.querySelectorAll('.character-card').length;gallery.characters=window.__opticalOriginalCharacters;state.visibleLimit=48;render();return JSON.stringify({initial,expanded,manualControl,sentinel:Boolean(sentinel)})})()"));
   if (boundedRenderState.initial !== 48 || boundedRenderState.expanded !== 60 || boundedRenderState.manualControl || !boundedRenderState.sentinel) throw new Error(`Large libraries did not expand automatically while scrolling (${JSON.stringify(boundedRenderState)}).`);
+  const pagingLayout = await evaluate(`(() => {
+    const gallery = getGallery();
+    gallery.characters = Array.from({ length: 150 }, (_, index) => ({
+      id: 'paging-' + index, name: 'Paging ' + index, images: [], dna: '', created: index, modified: index,
+      title: index % 2 ? 'A longer character title that can wrap across multiple lines in the grid' : '',
+      tags: index % 3 ? ['norse', 'warrior'] : [],
+    }));
+    state.visibleLimit = 48;
+    render();
+    const main = document.querySelector('.main-content');
+    main.scrollTo({ top: 0, behavior: 'instant' });
+    const bounds = main.getBoundingClientRect();
+    return { x: bounds.right - (bounds.width - main.clientWidth) / 2,
+      top: bounds.top, bottom: bounds.bottom, initial: document.querySelectorAll('.character-card').length };
+  })()`);
+  const dragScrollbar = (type, y) => command('Input.dispatchMouseEvent', {
+    type, x: pagingLayout.x, y, button: 'left',
+    buttons: type === 'mouseReleased' ? 0 : 1, clickCount: type === 'mouseMoved' ? 0 : 1,
+  });
+  const scrollbarStart = pagingLayout.top + 12;
+  await command('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pagingLayout.x, y: scrollbarStart });
+  await delay(200);
+  const pagingState = () => evaluate(`({ top: document.querySelector('.main-content').scrollTop,
+    height: document.querySelector('.main-content').scrollHeight, cards: document.querySelectorAll('.character-card').length })`);
+  const initialPagingState = await pagingState();
+  const dragSteps = [];
+  await dragScrollbar('mousePressed', scrollbarStart);
+  for (const fraction of [0.25, 0.40, 0.55, 0.70, 0.85, 0.98]) {
+    const y = scrollbarStart + (pagingLayout.bottom - scrollbarStart - 1) * fraction;
+    await dragScrollbar('mouseMoved', y);
+    await delay(120);
+    dragSteps.push(await pagingState());
+  }
+  await dragScrollbar('mouseReleased', pagingLayout.bottom - 4);
+  if (pagingLayout.initial !== 48 || dragSteps.at(-1).cards !== 150
+    || dragSteps.some((step, index) => step.height !== initialPagingState.height || step.top < (dragSteps[index - 1]?.top || 0))) {
+    throw new Error(`Scrollbar drag did not stay smooth through all portrait batches (${JSON.stringify({ initialPagingState, dragSteps })}).`);
+  }
+  for (const view of ['compact', 'table']) {
+    const jump = await evaluate(`(async () => {
+      state.view = ${JSON.stringify(view)};
+      state.visibleLimit = 48;
+      render();
+      const main = document.querySelector('.main-content');
+      const height = main.scrollHeight;
+      main.scrollTo({ top: height, behavior: 'instant' });
+      const top = main.scrollTop;
+      for (let attempt = 0; attempt < 40 && state.visibleLimit < 150; attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      return { height, top, afterHeight: main.scrollHeight, afterTop: main.scrollTop,
+        count: main.querySelectorAll('[data-character-id]').length };
+    })()`);
+    if (jump.count !== 150 || jump.height !== jump.afterHeight || Math.abs(jump.top - jump.afterTop) > 1) {
+      throw new Error(`Jumping to the bottom of the ${view} view changed the scroll range (${JSON.stringify(jump)}).`);
+    }
+  }
+  await evaluate("getGallery().characters=window.__opticalOriginalCharacters;state.visibleLimit=48;state.view='cards';render()");
   const restrainedArchiveChrome = JSON.parse(await evaluate("(()=>{const status=document.querySelector('.card-status');return JSON.stringify({subtitle:document.querySelector('.heading-subtitle')?.textContent.trim(),forbiddenCopy:document.querySelector('.main-content').textContent.includes('A living collection of faces & DNA')||document.querySelector('.main-content').textContent.includes('A visual sample library'),statusText:status?.textContent.trim(),statusLabel:status?.getAttribute('aria-label'),statusTitle:status?.title,topbarBorder:getComputedStyle(document.querySelector('.topbar')).borderBottomWidth})})()"));
   if (!/^\d+ characters$/.test(restrainedArchiveChrome.subtitle) || restrainedArchiveChrome.forbiddenCopy || restrainedArchiveChrome.statusText || !restrainedArchiveChrome.statusLabel || restrainedArchiveChrome.statusTitle !== restrainedArchiveChrome.statusLabel || restrainedArchiveChrome.topbarBorder !== '0px') throw new Error(`Restrained archive labels or seamless sticky header regressed (${JSON.stringify(restrainedArchiveChrome)}).`);
   await evaluate("state.galleries.push({name:'Second Archive',characters:[{id:'all-view-second',name:'Zulu record',title:'Second title',images:['all-view.png'],dna:'second dna',tags:['second'],created:3,modified:3}]});document.querySelector('[data-filter=all]').click()");

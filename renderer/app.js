@@ -300,21 +300,25 @@ function ensureImageUrls(character) {
   return request;
 }
 
-function syncPortraitLoadMore() {
+function syncPortraitLoadMore(total) {
   portraitLoadMoreObserver?.disconnect();
   portraitLoadMoreObserver = null;
-  const sentinel = app.querySelector('[data-load-more]');
+  const placeholders = app.querySelectorAll('[data-load-more]');
   const scrollContainer = app.querySelector('.main-content');
-  if (!sentinel || !scrollContainer) return;
-  portraitLoadMoreObserver = new IntersectionObserver((entries) => {
-    if (!entries.some((entry) => entry.isIntersecting && entry.target === sentinel)) return;
-    if (!sentinel.isConnected || app.querySelector('[data-load-more]') !== sentinel) return;
-    const total = visibleCharacters().length;
-    if (state.visibleLimit >= total) return;
-    state.visibleLimit = Math.min(total, state.visibleLimit + 48);
+  if (!placeholders.length || !scrollContainer) return;
+  const observer = new IntersectionObserver((entries) => {
+    if (portraitLoadMoreObserver !== observer) return;
+    let lastRequestedRecord = state.visibleLimit;
+    for (const { isIntersecting, target } of entries) {
+      if (isIntersecting) lastRequestedRecord = Math.max(lastRequestedRecord, Number(target.dataset.loadMore));
+    }
+    if (lastRequestedRecord <= state.visibleLimit) return;
+    const batches = Math.ceil((lastRequestedRecord - state.visibleLimit) / 48);
+    state.visibleLimit = Math.min(total, state.visibleLimit + batches * 48);
     render();
-  }, { root: scrollContainer, rootMargin: '0px 0px 640px 0px', threshold: 0.01 });
-  portraitLoadMoreObserver.observe(sentinel);
+  }, { root: scrollContainer, rootMargin: '0px 0px 640px 0px' });
+  portraitLoadMoreObserver = observer;
+  placeholders.forEach((placeholder) => observer.observe(placeholder));
 }
 
 function render(scope = 'all') {
@@ -325,7 +329,7 @@ function render(scope = 'all') {
   const characters = visibleCharacters();
   morphAppContent(app, `${chromeMarkup()}<div class="app-shell">${sidebarMarkup(state.galleries)}${mainMarkup(characters)}${inspectorMarkup(getActiveCharacter(), characters)}</div>${state.modal || ''}${contextMenuMarkup()}`);
   syncCharacterAppearance(app);
-  syncPortraitLoadMore();
+  syncPortraitLoadMore(characters.length);
   syncPortraitPlayback(app, Boolean(state.modal), true);
   syncGalleryBatchSelection();
   syncCollectionIndicator();

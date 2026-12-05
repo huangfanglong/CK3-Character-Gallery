@@ -28,6 +28,10 @@ function contextMenuMarkup() {
 }
 
 function cardMarkup(character, index, reorderable = false) {
+  const info = `<div><h3>${escapeHtml(character.name)}</h3>${character.title ? `<p>${escapeHtml(character.title)}</p>` : ''}</div>`;
+  if (index >= state.visibleLimit) {
+    return `<article class="card-placeholder" data-load-more="${index + 1}" aria-hidden="true" inert><div class="card-portrait"></div><div class="card-info">${info}<span class="more-button"></span></div></article>`;
+  }
   const favorite = state.favorites.has(character.id);
   const selected = !state.batchMode && state.activeId === character.id;
   const batchSelected = state.selectedCharacterIds.has(character.id);
@@ -41,16 +45,21 @@ function cardMarkup(character, index, reorderable = false) {
       <div class="card-index">${String(index + 1).padStart(2, '0')}</div>
       ${variantCount > 1 ? `<div class="card-bottom"><div class="card-cycle"><button data-cycle-portrait="-1" title="Previous cover portrait" aria-label="Previous cover portrait">‹</button><span>${coverIndex + 1}/${variantCount}</span><button data-cycle-portrait="1" title="Next cover portrait" aria-label="Next cover portrait">›</button></div></div>` : ''}
     </div>
-    <div class="card-info"><div><h3>${escapeHtml(character.name)}</h3>${character.title ? `<p>${escapeHtml(character.title)}</p>` : ''}</div><button class="more-button" data-action="more" title="More actions" aria-label="Manage ${escapeHtml(character.name)}">${icon('more')}</button></div>
+    <div class="card-info">${info}<button class="more-button" data-action="more" title="More actions" aria-label="Manage ${escapeHtml(character.name)}">${icon('more')}</button></div>
   </article>`;
 }
 
-function tableMarkup(character) {
+function tableMarkup(character, index) {
+  const name = `<span class="table-name"><strong>${escapeHtml(character.name)}</strong><small>${escapeHtml(character.title || 'Uncatalogued character')}</small></span>`;
+  const tags = `<span class="table-tags">${character.tags.slice(0, 2).map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join('')}</span>`;
+  if (index >= state.visibleLimit) {
+    return `<div class="table-row" data-load-more="${index + 1}" aria-hidden="true" inert><span class="table-avatar"></span>${name}${tags}</div>`;
+  }
   const favorite = state.favorites.has(character.id);
   const batchSelected = state.selectedCharacterIds.has(character.id);
   const coverIndex = coverVariantIndex(character);
   const preview = imageUrlFor(character, coverIndex) ? `<span class="table-portrait-preview" aria-hidden="true">${portraitMarkup(character, 'list-preview', coverIndex)}</span>` : '';
-  return `<button class="table-row ${!state.batchMode && state.activeId === character.id ? 'selected' : ''} ${state.batchMode ? 'batch-selectable' : ''} ${batchSelected ? 'batch-selected' : ''}" data-character-id="${escapeHtml(character.id)}"${state.batchMode ? ` aria-pressed="${batchSelected}"` : ''}><span class="table-avatar">${portraitMarkup(character, 'mini', coverIndex)}${preview}</span><span class="table-name"><strong>${escapeHtml(character.name)}</strong><small>${escapeHtml(character.title || 'Uncatalogued character')}</small></span><span class="table-tags">${character.tags.slice(0, 2).map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join('')}</span><span class="table-status ${character.status}">${character.status === 'ready' ? icon('check') + ' ready' : 'draft'}</span><span class="table-favorite ${favorite ? 'active' : ''}">${icon('star')}</span></button>`;
+  return `<button class="table-row ${!state.batchMode && state.activeId === character.id ? 'selected' : ''} ${state.batchMode ? 'batch-selectable' : ''} ${batchSelected ? 'batch-selected' : ''}" data-character-id="${escapeHtml(character.id)}"${state.batchMode ? ` aria-pressed="${batchSelected}"` : ''}><span class="table-avatar">${portraitMarkup(character, 'mini', coverIndex)}${preview}</span>${name}${tags}<span class="table-status ${character.status}">${character.status === 'ready' ? icon('check') + ' ready' : 'draft'}</span><span class="table-favorite ${favorite ? 'active' : ''}">${icon('star')}</span></button>`;
 }
 
 function sidebarMarkup(galleries) {
@@ -113,8 +122,6 @@ function commandDockMarkup(characters) {
 
 function mainMarkup(characters) {
   const queryLabel = state.query ? `Results for “${escapeHtml(state.query)}”` : '';
-  const visibleLimit = state.visibleLimit || 48;
-  const renderedCharacters = characters.slice(0, visibleLimit);
   const viewLabel = state.filters.favorites ? 'Favorites' : state.filters.dna === 'drafts' ? 'No DNA' : 'All';
   const galleryLabel = state.allGalleries ? 'All characters' : state.activeGallery;
   const archiveIndex = state.allGalleries ? 'ALL' : String(state.galleries.findIndex((gallery) => gallery.name === state.activeGallery) + 1).padStart(2, '0');
@@ -132,8 +139,7 @@ function mainMarkup(characters) {
     ${state.preview ? `<div class="preview-banner"><span><b>PREVIEW COLLECTION</b> This is a visual sample of the new archive experience.</span><button data-action="start-blank">Start with an empty gallery ${icon('arrow')}</button></div>` : ''}
     <section class="archive-heading"><div><p class="eyebrow">${state.preview ? 'DESIGN PREVIEW' : 'CHARACTER ARCHIVE'} / ${archiveIndex}</p>${titleMarkup}${subtitleMarkup}</div><button class="new-record heading-new" data-action="new-character">${icon('plus')} New character</button></section>
     <section class="library-toolbar" aria-label="Current view"><div class="view-label">${icon('grid')}<strong>${viewLabel}</strong><span>${characters.length}</span></div><div class="view-hint">${state.query ? `Matching “${escapeHtml(state.query)}”` : 'Select a portrait for Quick Look'}<span>↗</span></div></section>
-    ${state.view === 'table' ? `<section class="table-view"><div class="table-header"><span>PORTRAIT</span><span>CHARACTER</span><span>TAGS</span><span>STATUS</span><span></span></div>${renderedCharacters.length ? renderedCharacters.map(tableMarkup).join('') : emptyResultsMarkup()}</section>` : `<section class="card-grid ${state.view === 'compact' ? 'compact' : ''} ${state.livingContact ? 'living' : ''}">${renderedCharacters.length ? renderedCharacters.map((character, index) => cardMarkup(character, index, characters.length > 1 && !state.allGalleries && !state.preview && !state.batchMode)).join('') : emptyResultsMarkup()}</section>`}
-    ${characters.length > visibleLimit ? `<div class="load-more" data-load-more><span>More portraits appear as you scroll · ${renderedCharacters.length} of ${characters.length}</span></div>` : ''}
+    ${state.view === 'table' ? `<section class="table-view"><div class="table-header"><span>PORTRAIT</span><span>CHARACTER</span><span>TAGS</span><span>STATUS</span><span></span></div>${characters.length ? characters.map(tableMarkup).join('') : emptyResultsMarkup()}</section>` : `<section class="card-grid ${state.view === 'compact' ? 'compact' : ''} ${state.livingContact ? 'living' : ''}">${characters.length ? characters.map((character, index) => cardMarkup(character, index, characters.length > 1 && !state.allGalleries && !state.preview && !state.batchMode)).join('') : emptyResultsMarkup()}</section>`}
     <footer class="archive-footer"><span><span class="keyboard-dot"></span> Paste an in-game screenshot or a CK3 DNA anywhere to add an entry</span>></footer>
     ${commandDockMarkup(characters)}
     ${comparisonTrayMarkup()}
