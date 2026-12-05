@@ -66,7 +66,7 @@ if (!electron.app) {
           return new Promise((resolve) => { stalledCreate = resolve; });
         }
         if (type === 'create-record') dock.update({ mode: payload.frame ? 'framing' : 'success', characterId: 'character-1', characterName: payload.name || 'Unnamed character', dnaAttached: true, crop: { centerX: .5, centerY: .5, size: .35 }, sourceSize: { width: 1600, height: 900 }, undoUntil: Date.now() + 10_000 });
-        if (type === 'snapshot') dock.update({ mode: 'success', capture: null, message: 'Portrait and DNA saved.', undoUntil: Date.now() + 10_000 });
+        if (type === 'snapshot') dock.update({ mode: 'success', capture: null, crop: null, message: 'Portrait and DNA saved.', undoUntil: Date.now() + 10_000 });
         if (type === 'live-capture') dock.update({ mode: 'capture', capture: { state: 'recording', startedAt: Date.now() - 2200 } });
         if (type === 'toggle-capture') dock.update({ capture: { ...dock.state.capture, state: 'matching' } });
         if (type === 'live-import' && holdNextLiveImport) {
@@ -80,7 +80,7 @@ if (!electron.app) {
           dock.update({ mode: 'compact', liveTargetName, liveUndoUntil: Date.now() + 18_000, liveApplyId: operationId, message: '', busy: false });
         }
         if (type === 'live-undo') dock.update({ mode: 'compact', liveTargetName: '', liveUndoUntil: 0, liveApplyId: '', message: '', busy: false });
-        if (['dismiss', 'cancel-draft', 'discard-draft', 'finish-without-portrait', 'cancel-capture', 'live-cancel'].includes(type)) {
+        if (['view-gallery', 'dismiss', 'cancel-draft', 'discard-draft', 'finish-without-portrait', 'cancel-capture', 'live-cancel'].includes(type)) {
           dock.update({ mode: 'compact', capture: null, crop: null, characterId: null, liveUndoUntil: 0, liveRetry: false });
           if (stalledCreate) { stalledCreate({ ok: true, cancelled: true }); stalledCreate = null; }
         }
@@ -643,6 +643,39 @@ if (!electron.app) {
       assert.equal(createRecordCommands.at(-1).name, 'Aella of the Stepstones (edited)', 'The top-bar destination flow saves the edited name.');
       assert.equal(createRecordCommands.at(-1).collection, 'The Baltic Court');
       dock.update({ mode: 'compact' });
+
+      for (const command of ['view-gallery', 'dismiss']) {
+        await window.webContents.executeJavaScript(`(() => {
+          const bounds = document.querySelector('.dock').getBoundingClientRect();
+          document.dispatchEvent(new MouseEvent('mousemove', { clientX: bounds.x + bounds.width / 2, clientY: 2 }));
+          document.querySelector('[data-command=live-import]').click();
+        })()`);
+        await delay(40);
+        assert.equal(dock.state.liveImported, true);
+        await window.webContents.executeJavaScript('document.querySelector("[data-command=create-record][data-frame=true]").click()');
+        await delay(40);
+        assert.equal(dock.state.mode, 'framing');
+        await window.webContents.executeJavaScript('document.querySelector("[data-command=snapshot]").click()');
+        await delay(240);
+        assert.equal(dock.state.mode, 'success');
+        assert.equal(await window.webContents.executeJavaScript('document.querySelector("[data-command=undo-create]").disabled'), false);
+        await window.webContents.executeJavaScript(`(() => {
+          const button = document.querySelector('[data-command=${command}]');
+          const rect = button.getBoundingClientRect();
+          document.dispatchEvent(new MouseEvent('mousemove', { clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2 }));
+          button.click();
+        })()`);
+        await delay(300);
+        assert.equal(dock.state.mode, 'compact');
+        const resting = await window.webContents.executeJavaScript(`({
+          revealed: dockView.revealed,
+          hovered: dockHovered,
+          interactive,
+          height: document.querySelector('.dock').getBoundingClientRect().height,
+          controls: getComputedStyle(document.querySelector('.dock-bar')).visibility,
+        })`);
+        assert.deepEqual(resting, { revealed: false, hovered: false, interactive: false, height: 6, controls: 'hidden' }, `${command} retracts the dock without another pointer event.`);
+      }
 
       holdNextLiveImport = true;
       await window.webContents.executeJavaScript('document.querySelector("[data-command=live-import]").click()');

@@ -313,12 +313,13 @@ function closeMenus() {
   dockView.query = '';
 }
 
-function collapseDockAfterApply() {
+function retractDock() {
   closeMenus();
   dockView.pending = false;
   dockView.pendingCommand = null;
   if (dockRoot.contains(document.activeElement)) document.activeElement.blur();
   setDockRevealed(false);
+  setDockHovered(false);
   setInteractive(false);
 }
 
@@ -746,6 +747,7 @@ dockBridge.onState((nextState) => {
   const loopSearchValue = preserveLoopSearch ? input.value : '';
   const selection = preserveName ? { start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection } : null;
   const newLiveApply = nextState.mode === 'compact' && Boolean(nextState.liveApplyId) && nextState.liveApplyId !== dockState.liveApplyId;
+  const closedSaveConfirmation = dockState.mode === 'success' && nextState.mode === 'compact';
   if (((Number(nextState.commandEpoch) || 0) !== (Number(dockState.commandEpoch) || 0))
     || (nextState.mode === 'error' && dockView.pendingCommand?.type?.startsWith('live-'))) {
     /* The service publishes a terminal error before its IPC reply reaches the
@@ -753,9 +755,8 @@ dockBridge.onState((nextState) => {
     dockView.pending = false;
     dockView.pendingCommand = null;
   }
-  /* Every completed Apply returns immediately to the resting strip. The compact
-     controls still contain the latest Undo deadline and never block the next action. */
-  if (newLiveApply) collapseDockAfterApply();
+  /* Returning to compact after Apply or a save confirmation can happen without a mouseleave. */
+  if (newLiveApply || closedSaveConfirmation) retractDock();
   dockState = { ...dockState, ...nextState };
   if (preserveName || preserveDraftName) dockState.characterName = name;
   renderDock();
