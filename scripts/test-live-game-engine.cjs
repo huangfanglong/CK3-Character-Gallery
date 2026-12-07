@@ -96,6 +96,28 @@ assert.equal(decoded([0x48, 0xc7, 0xc0, 0x78, 0x56, 0x34, 0x12]).size, 7, 'REX.W
   assert.equal(fixture.process.handles.size, 0, 'A callback failure also closes its process handle.');
   assert.deepEqual(sanitizeResult('detect', { target: { id: 1, name: 'Aella' }, raw: fixture.process.dna() }), { target: { id: 1, name: 'Aella', nameIsKey: true } }, 'Detection exposes identity without exposing raw DNA.');
 
+  const reloaded = liveFixture();
+  const readReloaded = reloaded.process.read.bind(reloaded.process);
+  // ReadProcessMemory returns a snapshot, unlike the fixture's shared Buffer views.
+  reloaded.process.read = async (...args) => Buffer.from(await readReloaded(...args));
+  const reloadedEngine = new LiveGameEngine({ process: reloaded.process, readFile: async () => reloaded.pe.buffer });
+  reloadedEngine.loadCatalog = async () => reloaded.catalog;
+  await reloadedEngine.setEnabled(true);
+  assert.equal((await reloadedEngine.detect(reloaded.game)).target.id, 1);
+  const { idler, database } = reloaded.process.objects;
+  const singletonSlots = BASE + BigInt(RVA.data);
+  for (const [offset, oldAddress, newAddress] of [[0, idler, 0x5700000n], [8, database, 0x5800000n]]) {
+    reloaded.process.add(newAddress, Buffer.from(reloaded.process.memory.find((entry) => entry.address === oldAddress).data));
+    reloaded.process.pointer(oldAddress, 0, 0);
+    reloaded.process.pointer(singletonSlots, offset, newAddress);
+  }
+  assert.equal((await reloadedEngine.detect(reloaded.game)).target.id, 1, 'Detection follows replaced CK3 objects without restarting Live Game Link.');
+  reloaded.process.pointer(singletonSlots, 8, 0);
+  reloaded.process.pointer(singletonSlots, 0x40, 0x5800000n);
+  assert.equal((await reloadedEngine.detect(reloaded.game)).target.id, 1, 'A stale singleton slot is rediscovered from current CK3 memory.');
+  assert.equal(reloaded.process.writeCalls.length, 0);
+  await reloadedEngine.setEnabled(false);
+
   const candidateIds = liveFixture();
   const candidateEngine = new LiveGameEngine({ process: candidateIds.process, readFile: async () => candidateIds.pe.buffer });
   candidateEngine.loadCatalog = async () => candidateIds.catalog;
@@ -174,7 +196,8 @@ assert.equal(decoded([0x48, 0xc7, 0xc0, 0x78, 0x56, 0x34, 0x12]).size, 7, 'REX.W
       [addresses[1].toString(16), [recoveredHeap.process.objects.database]],
     ]);
   };
-  const recoveredEngine = new LiveGameEngine({ process: recoveredHeap.process, readFile: async () => recoveredHeap.pe.buffer });
+  let now = 10_000;
+  const recoveredEngine = new LiveGameEngine({ process: recoveredHeap.process, readFile: async () => recoveredHeap.pe.buffer, now: () => now });
   recoveredEngine.loadCatalog = async () => recoveredHeap.catalog;
   await recoveredEngine.setEnabled(true);
   assert.equal((await recoveredEngine.import(recoveredHeap.game)).target.id, 1);
@@ -191,6 +214,19 @@ assert.equal(decoded([0x48, 0xc7, 0xc0, 0x78, 0x56, 0x34, 0x12]).size, 7, 'REX.W
   recoveredWindows = [replacementWindow];
   assert.equal((await recoveredEngine.import(recoveredHeap.game)).target.id, 1, 'A stale cached heap object triggers one fresh scan instead of disabling later imports.');
   assert.equal(heapScans, 2);
+  const guiMemory = recoveredHeap.process.memory.find((entry) => entry.address === replacementGui).data;
+  guiMemory.writeFloatLE(0, 0x108);
+  for (let poll = 0; poll < 29; poll += 1) {
+    now += 1000;
+    await assert.rejects(recoveredEngine.detect(recoveredHeap.game), /character window is closed/);
+  }
+  assert.equal(heapScans, 2, 'Idle polling rechecks live candidates without repeatedly scanning the entire heap.');
+  now += 1000;
+  await assert.rejects(recoveredEngine.detect(recoveredHeap.game), /character window is closed/);
+  assert.equal(heapScans, 3, 'Background discovery can refresh stale candidates after the cooldown.');
+  guiMemory.writeFloatLE(1, 0x108);
+  assert.equal((await recoveredEngine.detect(recoveredHeap.game)).target.id, 1, 'Reopening the same window restores detection on the next poll.');
+  assert.equal(heapScans, 3);
   assert.equal(recoveredHeap.process.writeCalls.length, 0);
   await recoveredEngine.setEnabled(false);
 

@@ -8,6 +8,8 @@ const { WindowsLiveProcess } = require('./windows-live-process.cjs');
 const { rawToPersistentDna, dnaToRaw } = require('./live-dna-codec.cjs');
 const { loadEffectiveGeneCatalog } = require('./live-game-catalog.cjs');
 
+const BACKGROUND_HEAP_SCAN_INTERVAL_MS = 30_000;
+
 function fingerprintOf(target) { return `${target.pid}:${target.id}:${target.character}:${target.window}:${target.dnaPointer}:${target.geneCount}:${target.catalogHash}:${target.exeHash}`; }
 function validGame(game) {
   if (!Number.isInteger(game?.pid) || game.pid <= 0 || typeof game?.executablePath !== 'string' || !/^[a-z]:[\\/].*\\ck3\.exe$/i.test(game.executablePath)) throw new Error('Focus CK3 before using Live Game Link.');
@@ -75,7 +77,7 @@ class LiveGameEngine {
       this.activeHandle = opened.handle;
       const layout = cached ? cached.layout : await resolver.resolve();
       const catalog = await this.loadCatalog(identity.executablePath);
-      this.session = { identity, exeHash, catalog, layout, resolver, base: opened.base };
+      this.session = { identity, exeHash, catalog, layout, resolver, base: opened.base, nextHeapScanAt: 0 };
       if (!cached && this.cachePath) {
         const temporary = `${this.cachePath}.tmp`;
         await fs.mkdir(path.dirname(this.cachePath), { recursive: true });
@@ -95,19 +97,22 @@ class LiveGameEngine {
       return await callback(opened, session);
     } finally { this.activeHandle = null; this.process.close(opened.handle); }
   }
-  async heapObjects(handle, session) {
+  async heapObjects(handle, session, background) {
     if (session.heapObjects) return session.heapObjects;
     if (typeof this.process.findVtableInstances !== 'function') throw new Error('This CK3 process reader cannot search for live interface objects.');
+    if (background && this.now() < session.nextHeapScanAt) throw new Error('CK3 interface discovery is waiting to retry.');
     const database = await session.resolver.oneVtable(CHARACTER_DATABASE);
     const addresses = [session.base + BigInt(session.layout.windowVtableRva), session.resolver.address(database.rva)];
-    const found = await this.process.findVtableInstances(handle, addresses);
+    let found;
+    try { found = await this.process.findVtableInstances(handle, addresses); }
+    finally { session.nextHeapScanAt = this.now() + BACKGROUND_HEAP_SCAN_INTERVAL_MS; }
     session.heapObjects = {
       window: found.get(addresses[0].toString(16)) || [],
       database: found.get(addresses[1].toString(16)) || [],
     };
     return session.heapObjects;
   }
-  async windowCandidates(handle, session) {
+  async windowCandidates(handle, session, background) {
     const { resolver } = session;
     try {
       const idler = await resolver.staticObject(IDLER_CLASS);
@@ -119,14 +124,14 @@ class LiveGameEngine {
          pointers. A heap match is only a candidate: vtable, visible CPdxGuiWindow,
          shown ID, CCharacter class, embedded ID and database slot are all checked below. */
       if (typeof this.process.findVtableInstances !== 'function') throw error;
-      return (await this.heapObjects(handle, session)).window;
+      return (await this.heapObjects(handle, session, background)).window;
     }
   }
-  async databaseCandidates(handle, session) {
+  async databaseCandidates(handle, session, background) {
     try { return [await session.resolver.staticObject(CHARACTER_DATABASE)]; }
     catch (error) {
       if (typeof this.process.findVtableInstances !== 'function') throw error;
-      return (await this.heapObjects(handle, session)).database;
+      return (await this.heapObjects(handle, session, background)).database;
     }
   }
   async resolveWindowGui(handle, session, window) {
@@ -151,26 +156,29 @@ class LiveGameEngine {
     session.guiOffset = result.offset;
     return result;
   }
-  async readTarget(handle, session) {
+  async readTarget(handle, session, background = false) {
     const cachedHeap = session.heapObjects;
-    try { return await this.readTargetOnce(handle, session); }
+    try { return await this.readTargetOnce(handle, session, background); }
     catch (error) {
       const staleCandidates = /character database is unavailable|character window is closed|identity can be verified/.test(error.message);
       if (!cachedHeap || !staleCandidates) throw error;
+      // A closed panel is common while polling. Keep checking the cached objects for
+      // a reopen and leave broad rediscovery to the cooldown or a user action.
+      if (background && this.now() < session.nextHeapScanAt) throw error;
       /* CK3 can recreate its UI/database objects while the executable layout stays
          unchanged. Retry once with fresh heap candidates; never retry ambiguous identity. */
       session.heapObjects = null;
-      try { return await this.readTargetOnce(handle, session); }
-      catch (retryError) { session.heapObjects = null; throw retryError; }
+      try { return await this.readTargetOnce(handle, session, background); }
+      catch (retryError) { if (!background) session.heapObjects = null; throw retryError; }
     }
   }
-  async readTargetOnce(handle, session) {
+  async readTargetOnce(handle, session, background) {
     const { layout, catalog, resolver } = session;
     const read = (address, size) => this.process.read(handle, address, size);
     const pointer = async (address) => (await read(address, 8)).readBigUInt64LE(0);
     const expectedWindowVtable = session.base + BigInt(layout.windowVtableRva);
     const databases = [];
-    for (const database of await this.databaseCandidates(handle, session)) {
+    for (const database of await this.databaseCandidates(handle, session, background)) {
       try {
         if (!database || await resolver.className(database) !== CHARACTER_DATABASE) continue;
         const view = await read(database + 0x20n, 16);
@@ -183,7 +191,7 @@ class LiveGameEngine {
     if (!databases.length) throw new Error('CK3’s character database is unavailable. Load a save first.');
     const matches = [];
     let closed = false;
-    for (const window of await this.windowCandidates(handle, session)) {
+    for (const window of await this.windowCandidates(handle, session, background)) {
       try {
         if (!window || await pointer(window) !== expectedWindowVtable) continue;
         const gui = await this.resolveWindowGui(handle, session, window);
@@ -235,7 +243,7 @@ class LiveGameEngine {
   async detect(game) {
     this.game = validGame(game);
     return this.withProcess(false, async ({ handle }, session) => {
-      const target = await this.readTarget(handle, session);
+      const target = await this.readTarget(handle, session, true);
       return { target: publicTarget(target) };
     });
   }

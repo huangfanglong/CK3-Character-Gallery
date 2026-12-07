@@ -150,7 +150,8 @@ class Ck3LayoutResolver {
     /* Static singleton pointers can live in zero-initialized BSS beyond the bytes
        stored in the PE file. Read the mapped section, while keeping RTTI parsing
        restricted to file-backed data above. */
-    const data = await this.loadRuntimeSection('.data');
+    if (section.mappedSize > 256 * 1024 * 1024) throw new Error('CK3’s mapped .data section is too large to validate.');
+    const data = await this.readMemory(this.address(section.rva), section.mappedSize);
     const vtable = this.address(table.rva);
     const candidates = [];
     const pages = new Map();
@@ -180,8 +181,14 @@ class Ck3LayoutResolver {
     return rva;
   }
   async staticObject(className) {
+    const cachedRva = this.staticCache.get(className);
+    if (cachedRva !== undefined) {
+      const current = await this.pointer(this.address(cachedRva));
+      if (current && await this.className(current) === className) return current;
+      this.staticCache.delete(className);
+    }
     const rva = await this.findStatic(className);
-    const object = await this.pointerRva(rva);
+    const object = await this.pointer(this.address(rva));
     if (!object || await this.className(object) !== className) throw new Error(`CK3’s ${className} is unavailable. Load a save before using Live Game Link.`);
     return object;
   }
