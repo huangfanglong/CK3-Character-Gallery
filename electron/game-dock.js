@@ -323,6 +323,22 @@ function retractDock() {
   setInteractive(false);
 }
 
+function playDockApplyWave() {
+  const dock = dockRoot.querySelector('.dock');
+  if (!dock || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const currentWave = () => dock.getAnimations({ subtree: true }).find((animation) => animation.animationName === 'dock-apply-wave');
+  const playing = currentWave();
+  if (playing) {
+    playing.currentTime = 0;
+    return;
+  }
+  dock.setAttribute('data-apply-wave', '');
+  const wave = currentWave();
+  const clearWave = () => dock.removeAttribute('data-apply-wave');
+  if (wave) void wave.finished.then(clearWave, clearWave);
+  else clearWave();
+}
+
 function focusDraftName() {
   const field = document.querySelector('#character-name');
   if (!field || dockState.mode !== 'draft') return;
@@ -756,6 +772,7 @@ dockBridge.onState((nextState) => {
     dockView.pendingCommand = null;
   }
   /* Returning to compact after Apply or a save confirmation can happen without a mouseleave. */
+  if (newLiveApply && nextState.visible) playDockApplyWave();
   if (newLiveApply || closedSaveConfirmation) retractDock();
   dockState = { ...dockState, ...nextState };
   if (preserveName || preserveDraftName) dockState.characterName = name;

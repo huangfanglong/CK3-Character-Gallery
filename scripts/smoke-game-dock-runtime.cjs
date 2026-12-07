@@ -535,10 +535,26 @@ if (!electron.app) {
       assert.match(await window.webContents.executeJavaScript('document.querySelector("[data-command=live-prepare-apply]").title'), /Persistent clipboard DNA.*Aella/);
       await window.webContents.executeJavaScript('{ window.__applyDock = document.querySelector(".dock"); document.querySelector("[data-command=live-prepare-apply]").click(); }');
       await delay(40);
-      const applyMotion = JSON.parse(await window.webContents.executeJavaScript(`(()=>{const dock=document.querySelector('.dock');return JSON.stringify({sameNode:window.__applyDock===dock,height:dock.getBoundingClientRect().height,heightTransition:dock.getAnimations().some((animation)=>animation.transitionProperty==='height')});})()`));
+      const readApplyWave = () => window.webContents.executeJavaScript(`(() => {
+        const dock = document.querySelector('.dock');
+        const wave = dock.getAnimations({ subtree: true }).find((animation) => animation.animationName === 'dock-apply-wave');
+        return wave ? { startTime: wave.startTime, elapsed: wave.currentTime } : null;
+      })()`);
+      const readApplyMotion = () => window.webContents.executeJavaScript(`(() => {
+        const dock = document.querySelector('.dock');
+        return { sameNode: window.__applyDock === dock, height: dock.getBoundingClientRect().height,
+          heightTransition: dock.getAnimations().some((animation) => animation.transitionProperty === 'height') };
+      })()`);
+      let applyMotion = await readApplyMotion();
+      for (let attempt = 0; attempt < 5 && applyMotion.height === 48; attempt += 1) {
+        await delay(16);
+        applyMotion = await readApplyMotion();
+      }
       assert.equal(applyMotion.sameNode, true, 'Apply preserves the dock element throughout its collapse.');
       assert.equal(applyMotion.heightTransition, true, 'Apply uses the same CSS height transition as pointer exit.');
       assert.ok(applyMotion.height > 6 && applyMotion.height < 48, `Apply is visibly mid-collapse (${applyMotion.height}px).`);
+      const firstWave = await readApplyWave();
+      assert.ok(firstWave && firstWave.elapsed < 200, 'The success wave starts with the retraction.');
       assert.equal(dock.state.mode, 'compact', 'Apply returns directly to the normal controls without a confirmation or result screen.');
       assert.equal(await window.webContents.executeJavaScript('Boolean(document.querySelector(".live-confirm, [data-command=live-confirm-apply]"))'), false, 'Apply confirmation UI and commands are removed.');
       assert.equal(dock.state.message, '');
@@ -554,6 +570,7 @@ if (!electron.app) {
       assert.equal(immediateRetraction.applyDisabled, false, 'Apply stays available during the Undo period.');
       await delay(260);
       assert.equal(await window.webContents.executeJavaScript('document.querySelector(".dock").getBoundingClientRect().height'), 6);
+      assert.equal((await readApplyWave())?.startTime, firstWave.startTime, 'The same wave keeps playing on the resting strip.');
       monitor.state = null;
       monitor.emit('change', null);
       assert.equal(window.isVisible(), false);
@@ -569,6 +586,7 @@ if (!electron.app) {
       dock.present();
       await delay(20);
       assert.equal(await window.webContents.executeJavaScript('dockView.revealed'), false, 'Same-state publication cannot reveal the dock.');
+      assert.equal(await readApplyWave(), null, 'Returning to CK3 does not replay the last Apply wave.');
       await window.webContents.executeJavaScript(`document.dispatchEvent(new MouseEvent('mousemove',{bubbles:true,clientX:window.innerWidth/2,clientY:2}))`);
       await delay(260);
       const revealedUndo = JSON.parse(await window.webContents.executeJavaScript(`JSON.stringify({revealed:dockView.revealed,height:document.querySelector('.dock').getBoundingClientRect().height,undo:Boolean(document.querySelector('[data-command=live-undo]')),importDisabled:document.querySelector('[data-command=live-import]').disabled,applyDisabled:document.querySelector('[data-command=live-prepare-apply]').disabled})`));
@@ -586,6 +604,14 @@ if (!electron.app) {
       assert.notEqual(dock.state.liveApplyId, firstApplyId, 'The second Apply replaces the first Undo identity.');
       assert.ok(dock.state.liveUndoUntil > firstUndoDeadline, 'The second Apply restarts the 18-second Undo deadline.');
       assert.equal(await window.webContents.executeJavaScript('dockView.revealed'), false, 'Every new Apply retracts immediately, even from an open Undo control.');
+      const secondWave = await readApplyWave();
+      assert.ok(secondWave && secondWave.startTime > firstWave.startTime);
+      dock.present();
+      assert.equal((await readApplyWave())?.startTime, secondWave.startTime, 'A state refresh leaves the current wave playing.');
+      await window.webContents.executeJavaScript('document.querySelector("[data-command=live-prepare-apply]").click()');
+      await delay(40);
+      assert.equal(liveApplyCount, 3);
+      assert.ok((await readApplyWave())?.startTime > secondWave.startTime, 'A fresh Apply restarts a wave already playing on the same dock.');
       await window.webContents.executeJavaScript(`document.dispatchEvent(new MouseEvent('mousemove',{bubbles:true,clientX:window.innerWidth/2,clientY:2}))`);
       await delay(260);
       await window.webContents.executeJavaScript('document.querySelector("[data-command=live-undo]").click()');
@@ -704,8 +730,16 @@ if (!electron.app) {
       assert.equal(createRecordCommands.length, beforeCancelledDraftCreates, 'Cancelling a staged Quick Add creates no archive entry.');
       dock.update({ mode: 'compact', liveEnabled: true, busy: false });
 
-      await window.webContents.executeJavaScript('document.querySelector("[data-command=live-prepare-apply]").click()');
-      await delay(40);
+      cdp.attach('1.3');
+      try {
+        await cdp.sendCommand('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+        await window.webContents.executeJavaScript('document.querySelector("[data-command=live-prepare-apply]").click()');
+        await delay(40);
+        assert.equal(await readApplyWave(), null, 'Reduced motion skips the Apply wave.');
+      } finally {
+        await cdp.sendCommand('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
+        cdp.detach();
+      }
       assert.equal(dock.state.mode, 'compact');
       assert.equal(dock.state.liveApplySource, 'gallery');
       assert.equal(dock.state.liveSelectedName, 'Archived Aella');
