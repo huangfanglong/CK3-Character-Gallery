@@ -103,7 +103,8 @@ class LiveGameBridge {
       worker.postMessage({ id, action, ...payload });
     });
   }
-  detect(game) { return this.request('detect', { game }); }
+  // Initial read-only discovery can take several minutes in a large CK3 session.
+  detect(game) { return this.request('detect', { game }, 10 * 60_000); }
   import(game) { return this.request('import', { game }); }
   prepareApply(game, selection) { return this.request('prepare-apply', { game, selection }); }
   confirmApply(game, token) { return this.request('confirm-apply', { game, token }); }

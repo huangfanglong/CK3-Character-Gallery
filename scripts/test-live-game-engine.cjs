@@ -84,6 +84,8 @@ assert.equal(decoded([0x48, 0xc7, 0xc0, 0x78, 0x56, 0x34, 0x12]).size, 7, 'REX.W
   assert.equal(fixture.process.handles.size, 0);
   assert.deepEqual(fixture.process.openCalls.slice(accessCountBeforeDisabled).map((call) => call.write), [false, false], 'Discovery opens read-only handles.');
   const detected = await engine.detect(fixture.game);
+  fixture.process.pointer(fixture.process.objects.handler, 0x38, fixture.process.objects.window);
+  assert.equal((await engine.detect(fixture.game)).target.id, 1, 'Repeated references to the same window resolve without heap discovery.');
   assert.deepEqual(detected.target, { id: 1, name: 'Aella', nameIsKey: true });
   assert.equal(fixture.process.openCalls.at(-1).write, false, 'Target detection uses a read-only handle.');
   assert.equal(fixture.process.handles.size, 0, 'Detection closes its process handle.');

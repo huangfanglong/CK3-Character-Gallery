@@ -195,13 +195,13 @@ class Ck3LayoutResolver {
   async field(object, className, size) {
     const table = await this.oneVtable(className);
     const vtable = this.address(table.rva);
-    const candidates = [];
+    const candidates = new Set();
     for (let offset = 0; offset <= size - 8; offset += 8) {
       const pointer = await this.pointer(object + BigInt(offset));
-      if (pointer && await this.pointer(pointer) === vtable) candidates.push(pointer);
+      if (pointer && await this.pointer(pointer) === vtable) candidates.add(pointer);
     }
-    if (candidates.length !== 1) throw new Error(`CK3’s ${className} interface path is unavailable or ambiguous.`);
-    return candidates[0];
+    if (candidates.size !== 1) throw new Error(`CK3’s ${className} interface path is unavailable or ambiguous.`);
+    return candidates.values().next().value;
   }
   instruction(rva) {
     const section = this.sectionAtRva(rva, 1);
