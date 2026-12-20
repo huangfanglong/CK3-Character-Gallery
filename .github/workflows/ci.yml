@@ -23,3 +23,4 @@ jobs:
       - run: npm run test:capture-loop-runtime
       - run: npm run package:win:dir
       - run: npm run test:package-portrait-worker
+      - run: npm run test:package-game-dock

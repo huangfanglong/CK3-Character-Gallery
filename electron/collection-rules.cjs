@@ -1,0 +1,3 @@
+const MAX_COLLECTION_NAME_LENGTH = 120;
+
+module.exports = { MAX_COLLECTION_NAME_LENGTH };

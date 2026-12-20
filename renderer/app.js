@@ -56,7 +56,7 @@ function activeFilterCount() {
 }
 
 function availableTags() {
-  return [...new Set(getCharacters()
+  return [...new Set(getViewCharacters()
     .flatMap(characterTags)
     .map((tag) => String(tag).trim().toLowerCase())
     .filter(Boolean))]
@@ -72,8 +72,24 @@ function getGallery() {
   return state.galleries.find((gallery) => gallery.name === state.activeGallery) || state.galleries[0];
 }
 
+/* Writes always use the owning collection. The flattened source is read-only and is never
+   passed to gallery mutations, which keeps All characters safe across collection boundaries. */
 function getCharacters() {
   return getGallery()?.characters || [];
+}
+
+function getViewCharacters() {
+  return state.allGalleries ? state.galleries.flatMap((gallery) => gallery.characters) : getCharacters();
+}
+
+function galleryForCharacter(characterId) {
+  return state.galleries.find((gallery) => gallery.characters.some((character) => character.id === characterId)) || null;
+}
+
+function bindCharacterGallery(characterId) {
+  const gallery = galleryForCharacter(characterId);
+  if (gallery) state.activeGallery = gallery.name;
+  return gallery;
 }
 
 function getActiveCharacter() {
@@ -94,7 +110,6 @@ function normalizedCharacter(character) {
     status: character.dna?.trim() ? 'ready' : 'draft',
     title: character.title === 'Uncatalogued character' ? '' : character.title || '',
     variants: character.variants || character.images?.length || 0,
-    color: character.color || colorFor(character.name),
   };
   const nameColor = normalizeAppearanceColor(character.nameColor);
   const titleColor = normalizeAppearanceColor(character.titleColor);
@@ -105,13 +120,8 @@ function normalizedCharacter(character) {
   return normalized;
 }
 
-function colorFor(name = '') {
-  const colors = ['rust', 'violet', 'olive', 'ochre', 'blue', 'plum'];
-  return colors[[...name].reduce((sum, letter) => sum + letter.charCodeAt(0), 0) % colors.length];
-}
-
 function visibleCharacters() {
-  let characters = getCharacters().map(normalizedCharacter);
+  let characters = getViewCharacters().map(normalizedCharacter);
   const query = state.query.trim().toLowerCase();
   if (query) {
     if (query.startsWith('tag:') || query.startsWith('tags:')) {
@@ -121,7 +131,6 @@ function visibleCharacters() {
       characters = characters.filter((character) => `${character.name} ${character.title} ${character.tags.join(' ')}`.toLowerCase().includes(query));
     }
   }
-  if (state.filters.dna === 'ready') characters = characters.filter((character) => character.status === 'ready');
   if (state.filters.dna === 'drafts') characters = characters.filter((character) => character.status === 'draft');
   if (state.filters.favorites) characters = characters.filter((character) => state.favorites.has(character.id));
   if (state.filters.tags.size) {
@@ -155,7 +164,7 @@ function coverVariantIndex(character) {
 function portraitMarkup(character, size = 'card', variantIndex = 0) {
   const image = imageUrlFor(character, variantIndex);
   if (image?.split(/[?#]/, 1)[0].toLowerCase().endsWith('.webm')) {
-    const playback = ['list-preview', 'thumb'].includes(size) ? 'interaction' : 'viewport';
+    const playback = ['list-preview', 'thumb'].includes(size) || (size === 'card' && state.livingContact) ? 'interaction' : 'viewport';
     return `<video class="portrait-image portrait-video ${size}" src="${escapeHtml(image)}" data-portrait-playback="${playback}" loop muted playsinline preload="metadata" aria-label="${escapeHtml(character.name)} portrait"></video>`;
   }
   if (image) return `<img class="portrait-image ${size}" src="${escapeHtml(image)}" alt="${escapeHtml(character.name)} portrait" />`;
@@ -169,13 +178,14 @@ function icon(name) {
     close: '<path d="m6 6 12 12M18 6 6 18"></path>',
     sliders: '<path d="M4 6h16M7 12h10M10 18h4"></path>',
     grid: '<rect x="4" y="4" width="6" height="6" rx="1"></rect><rect x="14" y="4" width="6" height="6" rx="1"></rect><rect x="4" y="14" width="6" height="6" rx="1"></rect><rect x="14" y="14" width="6" height="6" rx="1"></rect>',
+    columns: '<rect x="3" y="5" width="5" height="14" rx="1"></rect><rect x="10" y="5" width="5" height="14" rx="1"></rect><rect x="17" y="5" width="4" height="14" rx="1"></rect>',
     list: '<path d="M8 6h12M8 12h12M8 18h12"></path><path d="M4 6h.01M4 12h.01M4 18h.01"></path>',
+    motion: '<path d="m9 7 8 5-8 5z"></path><path d="M4 8v8M2 10v4"></path>',
     copy: '<rect x="8" y="8" width="10" height="10" rx="2"></rect><path d="M6 16H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>',
     star: '<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z"></path>',
     more: '<circle cx="5" cy="12" r="1"></circle><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle>',
     arrow: '<path d="M5 12h14M13 6l6 6-6 6"></path>',
     download: '<path d="M12 4v11M8 11l4 4 4-4M5 20h14"></path>',
-    folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>',
     check: '<path d="m5 12 4 4L19 6"></path>',
     edit: '<path d="M12 20h9"></path><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z"></path>',
     palette: '<path d="M12 3a9 9 0 0 0 0 18h1.5a2 2 0 0 0 0-4H12a2 2 0 0 1 0-4h3a6 6 0 0 0 0-12z"></path><circle cx="7.5" cy="10.5" r=".8"></circle><circle cx="9" cy="6.8" r=".8"></circle><circle cx="13" cy="6" r=".8"></circle>',
@@ -187,6 +197,8 @@ function icon(name) {
 }
 
 let lastRenderedActiveId = null;
+let quickLookReturnId = null;
+let pendingLibraryTransition = null;
 let portraitSourceRequest = null;
 const MAX_ANIMATED_PORTRAIT_BYTES = 50 * 1024 * 1024;
 
@@ -219,39 +231,126 @@ function characterForPortraitTarget(target) {
   return state.galleries.find((gallery) => gallery.name === target.galleryName)?.characters.find((character) => character.id === target.characterId) || null;
 }
 
+let portraitLoadMoreObserver = null;
+const imageUrlSignatures = new WeakMap();
+const imageUrlRequests = new Map();
+let imageUrlRenderQueued = false;
+
+function imagePathsFor(character) {
+  return (character?.images || []).filter(Boolean);
+}
+
+function imagePathSignature(paths) {
+  return JSON.stringify(paths);
+}
+
+function imageUrlRecords(records) {
+  const required = records.slice(0, state.visibleLimit || 48);
+  if (state.activeId && ['character', 'variant'].includes(state.focusContext)) {
+    const active = getActiveCharacter();
+    if (active) required.push(active);
+  }
+  comparisonRecords().forEach(({ character }) => required.push(character));
+  return [...new Map(required.filter(Boolean).map((character) => [character.id, character])).values()];
+}
+
+function cachedImageUrls(character, paths, signature) {
+  const existing = state.imageUrls.get(character.id);
+  if (!existing || existing.length !== paths.length) return false;
+  const previousSignature = imageUrlSignatures.get(existing);
+  // URL arrays supplied by portrait mutations and integrations are already resolved.
+  return previousSignature === undefined || previousSignature === signature;
+}
+
+function queueImageUrlRender() {
+  if (imageUrlRenderQueued) return;
+  imageUrlRenderQueued = true;
+  queueMicrotask(() => {
+    imageUrlRenderQueued = false;
+    render();
+  });
+}
+
+function ensureImageUrls(character) {
+  const paths = imagePathsFor(character);
+  const signature = imagePathSignature(paths);
+  if (cachedImageUrls(character, paths, signature)) return Promise.resolve(false);
+  if (!paths.length) {
+    const hadUrls = Boolean(state.imageUrls.get(character.id)?.length);
+    const urls = [];
+    imageUrlSignatures.set(urls, signature);
+    state.imageUrls.set(character.id, urls);
+    return Promise.resolve(hadUrls);
+  }
+  const key = `${character.id}:${signature}`;
+  const existingRequest = imageUrlRequests.get(key);
+  if (existingRequest) return existingRequest;
+  const request = Promise.all(paths.map((imagePath) => desktop.imageUrl(imagePath)))
+    .then((urls) => {
+      const current = galleryForCharacter(character.id)?.characters.find((item) => item.id === character.id);
+      if (!current || imagePathSignature(imagePathsFor(current)) !== signature) return false;
+      imageUrlSignatures.set(urls, signature);
+      state.imageUrls.set(character.id, urls);
+      return true;
+    })
+    .finally(() => {
+      if (imageUrlRequests.get(key) === request) imageUrlRequests.delete(key);
+    });
+  imageUrlRequests.set(key, request);
+  return request;
+}
+
+function syncPortraitLoadMore(total) {
+  portraitLoadMoreObserver?.disconnect();
+  portraitLoadMoreObserver = null;
+  const placeholders = app.querySelectorAll('[data-load-more]');
+  const scrollContainer = app.querySelector('.main-content');
+  if (!placeholders.length || !scrollContainer) return;
+  const observer = new IntersectionObserver((entries) => {
+    if (portraitLoadMoreObserver !== observer) return;
+    let lastRequestedRecord = state.visibleLimit;
+    for (const { isIntersecting, target } of entries) {
+      if (isIntersecting) lastRequestedRecord = Math.max(lastRequestedRecord, Number(target.dataset.loadMore));
+    }
+    if (lastRequestedRecord <= state.visibleLimit) return;
+    const batches = Math.ceil((lastRequestedRecord - state.visibleLimit) / 48);
+    state.visibleLimit = Math.min(total, state.visibleLimit + batches * 48);
+    render();
+  }, { root: scrollContainer, rootMargin: '0px 0px 640px 0px' });
+  portraitLoadMoreObserver = observer;
+  placeholders.forEach((placeholder) => observer.observe(placeholder));
+}
+
 function render(scope = 'all') {
   if (scope === 'selection') return renderSelection();
   if (scope === 'context') return renderContextMenu();
   if (scope === 'modal') return renderModal();
   if (scope === 'chrome') return renderChrome();
   const characters = visibleCharacters();
-  morphAppContent(app, `${chromeMarkup()}<div class="app-shell">${sidebarMarkup(state.galleries)}${mainMarkup(characters)}${inspectorMarkup(getActiveCharacter())}</div>${state.modal || ''}${contextMenuMarkup()}`);
+  morphAppContent(app, `${chromeMarkup()}<div class="app-shell">${sidebarMarkup(state.galleries)}${mainMarkup(characters)}${inspectorMarkup(getActiveCharacter(), characters)}</div>${state.modal || ''}${contextMenuMarkup()}`);
   syncCharacterAppearance(app);
+  syncPortraitLoadMore(characters.length);
   syncPortraitPlayback(app, Boolean(state.modal), true);
   syncGalleryBatchSelection();
+  syncCollectionIndicator();
+  const libraryTransition = pendingLibraryTransition;
+  pendingLibraryTransition = null;
+  animateLibraryTransition(libraryTransition);
   lastRenderedActiveId = state.activeId;
   if (state.focusDnaSave) focusWithoutScroll(app.querySelector('[data-action="save-dna"]'));
   if (state.sortMenuOpen) focusWithoutScroll(app.querySelector('[data-sort][aria-selected="true"]'));
-  void updateImageUrls().catch((error) => showToast(readableError(error, 'Portrait previews could not be loaded.'), 'info'));
+  void updateImageUrls(characters).catch((error) => showToast(readableError(error, 'Portrait previews could not be loaded.'), 'info'));
+  syncLiveGameSelection();
 }
 
 function focusWithoutScroll(element) {
   element?.focus({ preventScroll: true });
 }
 
-async function updateImageUrls() {
+async function updateImageUrls(records = visibleCharacters()) {
   if (!desktop) return;
-  const chars = getCharacters();
-  let changed = false;
-  for (const character of chars) {
-    const paths = (character.images || []).filter(Boolean);
-    const existing = state.imageUrls.get(character.id);
-    if (existing?.length === paths.length) continue;
-    if (!paths.length) { state.imageUrls.set(character.id, []); continue; }
-    state.imageUrls.set(character.id, await Promise.all(paths.map((imagePath) => desktop.imageUrl(imagePath))));
-    changed = true;
-  }
-  if (changed) render();
+  const changed = await Promise.all(imageUrlRecords(records).map(ensureImageUrls));
+  if (changed.some(Boolean)) queueImageUrlRender();
 }
 
 function renderSelection() {
@@ -260,9 +359,64 @@ function renderSelection() {
     if (state.activeId && !state.batchMode) app.querySelector(`[data-character-id="${CSS.escape(state.activeId)}"]`)?.classList.add('selected');
     lastRenderedActiveId = state.activeId;
   }
-  const inspector = app.querySelector('.inspector');
-  if (inspector) syncCharacterAppearance(morphAppRegion(inspector, inspectorMarkup(getActiveCharacter())));
+  const current = app.querySelector('.quick-overlay') || app.querySelector('.app-shell > .inspector');
+  const character = getActiveCharacter();
+  const next = morphAppRegion(current, inspectorMarkup(character, character ? visibleCharacters() : []));
+  if (next) syncCharacterAppearance(next);
   syncPortraitPlayback(app, Boolean(state.modal));
+  syncLiveGameSelection();
+}
+
+function closeQuickLook() {
+  const returnId = quickLookReturnId || state.activeId;
+  quickLookReturnId = null;
+  resetSelection();
+  render('selection');
+  const returnTarget = app.querySelector(`[data-character-id="${CSS.escape(returnId || '')}"]`);
+  focusWithoutScroll(returnTarget || app.querySelector('#search-input'));
+  if (returnTarget && !returnTarget.matches(':hover')) suppressPortraitFocusPlayback(returnTarget);
+}
+
+function navigateQuickLook(direction) {
+  const records = visibleCharacters();
+  const index = records.findIndex((character) => character.id === state.activeId);
+  const nextIndex = index + direction;
+  const next = records[nextIndex];
+  if (!next) return;
+  const origin = capturePortraitMotion(app.querySelector('.quick-sheet .inspector-portrait'));
+  const needsGrowth = nextIndex >= state.visibleLimit;
+  if (needsGrowth) state.visibleLimit = Math.min(records.length, Math.max(nextIndex + 1, state.visibleLimit + 48));
+  quickLookReturnId ||= state.activeId;
+  bindCharacterGallery(next.id);
+  resetSelection(next.id);
+  render(needsGrowth ? 'all' : 'selection');
+  void animateQuickLookNavigation(origin, app.querySelector('.quick-sheet .inspector-portrait'), direction);
+  focusWithoutScroll(app.querySelector(`[data-action="${direction < 0 ? 'previous' : 'next'}-character"]`));
+}
+
+function trapQuickLookFocus(event) {
+  const sheet = app.querySelector('.quick-sheet');
+  if (!sheet || state.modal || event.key !== 'Tab') return false;
+  const controls = [...sheet.querySelectorAll('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex="0"]')];
+  if (!controls.length) return false;
+  const first = controls[0];
+  const last = controls.at(-1);
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    focusWithoutScroll(last);
+    return true;
+  }
+  if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    focusWithoutScroll(first);
+    return true;
+  }
+  if (!sheet.contains(document.activeElement)) {
+    event.preventDefault();
+    focusWithoutScroll(first);
+    return true;
+  }
+  return false;
 }
 
 function renderChrome() {
@@ -299,10 +453,21 @@ function installEventDelegation() {
   app.addEventListener('focusin', (event) => {
     if (event.target.closest?.('.dna-modal') && event.target.dataset?.action !== 'save-dna') state.focusDnaSave = false;
     setPortraitPlaybackActive(event.target.closest?.('.variant-thumb'), true);
+    setPortraitPlaybackActive(event.target.closest?.('.character-card'), true);
   });
   app.addEventListener('focusout', (event) => {
+    const input = event.target;
+    /* A render can remove the focused editor while morphChildren is still iterating.
+       Finish after that stack so the rename's own render cannot re-enter DOM mutation. */
+    if (input.id === 'gallery-name-input') queueMicrotask(() => { void finishInlineGalleryRename(input); });
+    if (input.id === 'character-name-input') queueMicrotask(() => { void finishInlineCharacterNameRename(input); });
     const thumb = event.target.closest?.('.variant-thumb');
     if (thumb && !thumb.contains(event.relatedTarget) && !thumb.matches(':hover')) setPortraitPlaybackActive(thumb, false);
+    const card = event.target.closest?.('.character-card');
+    if (card && !card.contains(event.relatedTarget)) {
+      allowPortraitFocusPlayback(card);
+      if (!card.matches(':hover')) setPortraitPlaybackActive(card, false);
+    }
   });
   app.addEventListener('mouseover', (event) => {
     const thumb = event.target.closest?.('.variant-thumb');
@@ -316,14 +481,41 @@ function installEventDelegation() {
   app.addEventListener('scroll', (event) => {
     if (event.target?.id === 'note-input') syncNoteHighlightScroll(event.target);
   }, true);
-  app.addEventListener('mouseenter', showTablePortraitPreview, true);
-  app.addEventListener('mouseleave', hideTablePortraitPreview, true);
+  app.addEventListener('mouseenter', (event) => {
+    showTablePortraitPreview(event);
+    if (event.target instanceof Element && event.target.matches('.character-card')) setPortraitPlaybackActive(event.target, true);
+  }, true);
+  app.addEventListener('mouseleave', (event) => {
+    hideTablePortraitPreview(event);
+    if (event.target instanceof Element && event.target.matches('.character-card') && !event.target.contains(event.relatedTarget)) setPortraitPlaybackActive(event.target, false);
+  }, true);
   installReorderDelegation();
 }
 
 function handleDelegatedClick(event) {
   if (!(event.target instanceof Element)) return;
-  if (state.galleryBatchMode && !event.target.closest('.collection-nav, .context-menu, .modal-backdrop')) {
+  if (state.liveLinkConsentPending && !['live-link-accept', 'live-link-decline'].includes(event.target.closest('[data-action]')?.dataset.action)) return;
+  const removeButton = event.target.closest('[data-remove-comparison]');
+  if (removeButton) {
+    event.stopPropagation();
+    return removeComparison(removeButton.dataset.removeComparison);
+  }
+  const comparisonVariant = event.target.closest('[data-compare-variant]');
+  if (comparisonVariant) {
+    event.stopPropagation();
+    return setComparisonVariant(comparisonVariant.dataset.compareVariant, Number(comparisonVariant.dataset.variantIndex));
+  }
+  const comparisonTab = event.target.closest('[data-comparison-tab]');
+  if (comparisonTab) {
+    event.stopPropagation();
+    return setComparisonTab(comparisonTab.dataset.comparisonTab);
+  }
+  const comparisonZoom = event.target.closest('[data-compare-zoom]');
+  if (comparisonZoom) {
+    event.stopPropagation();
+    return changeComparisonZoom(Number(comparisonZoom.dataset.compareZoom));
+  }
+  if (state.galleryBatchMode && !event.target.closest('.collection-nav, .context-menu, .modal-backdrop, .comparison-tray')) {
     cancelGalleryBatchSelection(false);
     syncGalleryBatchSelection();
   }
@@ -346,7 +538,9 @@ function handleDelegatedClick(event) {
   if (moreButton) {
     event.stopPropagation();
     if (state.batchMode) return;
-    resetSelection(moreButton.closest('[data-character-id]')?.dataset.characterId || state.activeId);
+    const characterId = moreButton.closest('[data-character-id]')?.dataset.characterId || state.activeId;
+    bindCharacterGallery(characterId);
+    resetSelection(characterId);
     render('selection');
     return showManageModal();
   }
@@ -380,9 +574,8 @@ function handleDelegatedClick(event) {
   const filterButton = event.target.closest('[data-filter]');
   if (filterButton) {
     const filter = filterButton.dataset.filter;
-    if (filter === 'all') clearFilters(false);
+    if (filter === 'all') { activateAllCharacters(); return render(); }
     if (filter === 'favorites') state.filters.favorites = !state.filters.favorites;
-    if (filter === 'ready' || filter === 'drafts') state.filters.dna = state.filters.dna === filter ? 'all' : filter;
     state.filterPanelOpen = false;
     return render();
   }
@@ -396,6 +589,7 @@ function handleDelegatedClick(event) {
   const viewButton = event.target.closest('[data-view]');
   if (viewButton) {
     state.view = viewButton.dataset.view;
+    state.visibleLimit = 48;
     return render();
   }
   const appearanceSwatch = event.target.closest('[data-appearance-color]');
@@ -418,6 +612,13 @@ function handleDelegatedClick(event) {
     input.focus({ preventScroll: true });
     return;
   }
+  const quickTab = event.target.closest('[data-quick-tab]');
+  if (quickTab) {
+    state.quickTab = quickTab.dataset.quickTab;
+    render('selection');
+    return focusWithoutScroll(app.querySelector(`[data-quick-tab="${state.quickTab}"]`));
+  }
+  if (event.target.classList.contains('quick-overlay')) return closeQuickLook();
   const actionButton = event.target.closest('[data-action]');
   if (actionButton) return action(actionButton.dataset.action);
   const characterElement = event.target.closest('[data-character-id]');
@@ -425,25 +626,137 @@ function handleDelegatedClick(event) {
   const blankArchiveSpace = event.target.classList.contains('main-content')
     || event.target.classList.contains('card-grid')
     || event.target.classList.contains('table-view');
-  if (blankArchiveSpace && state.activeId) {
-    resetSelection();
-    render('selection');
-  }
+  if (blankArchiveSpace && state.activeId) closeQuickLook();
 }
 
 function selectCharacterElement(element, event) {
   if (state.batchMode || event.ctrlKey || event.metaKey) return toggleBatchSelection(element.dataset.characterId, event.ctrlKey || event.metaKey);
+  quickLookReturnId = element.dataset.characterId;
+  bindCharacterGallery(element.dataset.characterId);
   resetSelection(element.dataset.characterId);
   render('selection');
-  restoreSelectionFocus();
+  focusWithoutScroll(app.querySelector('.quick-sheet [data-action="close-inspector"]'));
+}
+
+function startInlineGalleryRename() {
+  const gallery = getGallery();
+  if (!gallery || state.preview || state.allGalleries) return;
+  state.galleryRenameSource = gallery.name;
+  render();
+  const input = app.querySelector('#gallery-name-input');
+  focusWithoutScroll(input);
+  input?.setSelectionRange(input.value.length, input.value.length);
+}
+
+function startInlineCharacterNameRename() {
+  const character = getActiveCharacter();
+  if (!character || state.preview) return;
+  state.characterNameRenameSource = character.id;
+  render('selection');
+  const input = app.querySelector('#character-name-input');
+  focusWithoutScroll(input);
+  input?.setSelectionRange(input.value.length, input.value.length);
+}
+
+async function finishInlineCharacterNameRename(input) {
+  if (!input || input.dataset.finished === 'true') return;
+  input.dataset.finished = 'true';
+  const characterId = state.characterNameRenameSource;
+  const character = getActiveCharacter();
+  if (!character || character.id !== characterId) { state.characterNameRenameSource = null; render('selection'); return; }
+  const value = input.value.trim();
+  const restoreFocus = () => focusWithoutScroll(app.querySelector('[data-action="edit-character-name"]'));
+  if (input.dataset.cancelled === 'true' || value === character.name) {
+    state.characterNameRenameSource = null;
+    render('selection');
+    restoreFocus();
+    return;
+  }
+  if (!value) {
+    delete input.dataset.finished;
+    showToast('Character name cannot be empty.', 'info');
+    focusWithoutScroll(input);
+    input.select();
+    return;
+  }
+  const previousName = character.name;
+  const previousModified = character.modified;
+  character.name = value;
+  character.modified = Date.now();
+  state.characterNameRenameSource = null;
+  render('selection');
+  if (!(await saveLibrary())) {
+    character.name = previousName;
+    character.modified = previousModified;
+    render('selection');
+    restoreFocus();
+    return;
+  }
+  showToast('Character record renamed.', 'success');
+  restoreFocus();
+}
+
+async function finishInlineGalleryRename(input) {
+  if (!input || input.dataset.finished === 'true') return;
+  input.dataset.finished = 'true';
+  const sourceName = state.galleryRenameSource;
+  const gallery = state.galleries.find((item) => item.name === sourceName);
+  const restoreFocus = input.dataset.restoreFocus === 'true';
+  const focusTitle = () => { if (restoreFocus) focusWithoutScroll(app.querySelector('[data-action="edit-gallery-title"]')); };
+  if (!gallery) { state.galleryRenameSource = null; render(); return; }
+  const value = input.value.trim();
+  if (input.dataset.cancelled === 'true' || value === gallery.name) {
+    state.galleryRenameSource = null;
+    render();
+    focusTitle();
+    return;
+  }
+  if (!value || value.length > MAX_COLLECTION_NAME_LENGTH || state.galleries.some((item) => item !== gallery && item.name.toLowerCase() === value.toLowerCase())) {
+    delete input.dataset.finished;
+    showToast(!value ? 'Collection name cannot be empty.' : value.length > MAX_COLLECTION_NAME_LENGTH ? `Collection names cannot exceed ${MAX_COLLECTION_NAME_LENGTH} characters.` : 'A collection with that name already exists.', 'info');
+    focusWithoutScroll(input);
+    input.select();
+    return;
+  }
+  const previousModified = gallery.modified;
+  gallery.name = value;
+  gallery.modified = Date.now();
+  if (state.activeGallery === sourceName) state.activeGallery = value;
+  state.galleryRenameSource = null;
+  render();
+  if (!(await saveLibrary())) {
+    gallery.name = sourceName;
+    gallery.modified = previousModified;
+    if (state.activeGallery === value) state.activeGallery = sourceName;
+    render();
+    focusTitle();
+    return;
+  }
+  showToast('Collection renamed.', 'success');
+  focusTitle();
 }
 
 function activateGallery(name) {
+  if (state.allGalleries || state.activeGallery !== name) pendingLibraryTransition = captureLibraryMotion();
+  state.allGalleries = false;
   state.activeGallery = name;
+  state.visibleLimit = 48;
   resetSelection();
   clearFilters(false);
   state.filterPanelOpen = false;
   state.sort = gallerySortMode();
+  cancelBatchSelection(false);
+  cancelGalleryBatchSelection(false);
+}
+
+function activateAllCharacters() {
+  if (!state.allGalleries) pendingLibraryTransition = captureLibraryMotion();
+  state.allGalleries = true;
+  state.visibleLimit = 48;
+  resetSelection();
+  clearFilters(false);
+  state.filterPanelOpen = false;
+  state.sort = 'recent';
   cancelBatchSelection(false);
   cancelGalleryBatchSelection(false);
 }
@@ -461,8 +774,9 @@ function handleDelegatedContextMenu(event) {
       }
       return openContextMenu(event, { type: 'batch', ids: [...state.selectedCharacterIds] });
     }
-    resetSelection(characterElement.dataset.characterId);
-    return openContextMenu(event, { type: 'character', id: characterElement.dataset.characterId });
+    const originGallery = { activeGallery: state.activeGallery, allGalleries: state.allGalleries };
+    bindCharacterGallery(characterElement.dataset.characterId);
+    return openContextMenu(event, { type: 'character', id: characterElement.dataset.characterId, originGallery });
   }
   const galleryButton = event.target.closest('[data-gallery]');
   if (galleryButton) {
@@ -485,6 +799,7 @@ function handleDelegatedKeydown(event) {
   if (!(event.target instanceof Element)) return;
   if (trapAppearanceFocus(event)) return;
   if (trapLiveCaptureFocus(event)) return;
+  if (trapQuickLookFocus(event)) return;
   const sortButton = event.target.closest('[data-sort]');
   if (sortButton) {
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
@@ -495,6 +810,23 @@ function handleDelegatedKeydown(event) {
       : event.key === 'End' ? options.length - 1
         : (index + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
     return options[next]?.focus();
+  }
+  if (event.target.id === 'gallery-name-input') {
+    if (!['Enter', 'Escape'].includes(event.key) || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.target.dataset.restoreFocus = 'true';
+    if (event.key === 'Escape') event.target.dataset.cancelled = 'true';
+    event.target.blur();
+    return;
+  }
+  if (event.target.id === 'character-name-input') {
+    if (!['Enter', 'Escape'].includes(event.key) || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === 'Escape') event.target.dataset.cancelled = 'true';
+    event.target.blur();
+    return;
   }
   if (event.target.id === 'character-title') {
     const titleInput = event.target;
@@ -512,8 +844,13 @@ function handleDelegatedInput(event) {
   if (target.matches?.('[data-appearance-custom]')) {
     return updateAppearanceSelection(target.dataset.appearanceCustom, target.value);
   }
+  if (target.id === 'collection-search-input') {
+    state.galleryQuery = target.value;
+    return render();
+  }
   if (target.id === 'search-input') {
     state.query = target.value;
+    state.visibleLimit = 48;
     return render();
   }
   if (target.id === 'dna-input') {
@@ -557,10 +894,9 @@ function openContextMenu(event, target) {
   state.contextMenu = {
     ...target,
     x: Math.max(8, Math.min(event.clientX, window.innerWidth - 218)),
-    y: Math.max(8, Math.min(event.clientY, window.innerHeight - (target.type === 'collection' ? 204 : target.type === 'batch' || target.type === 'gallery-batch' ? 112 : 378))),
+    y: Math.max(8, Math.min(event.clientY, window.innerHeight - (target.type === 'collection' ? 204 : target.type === 'batch' || target.type === 'gallery-batch' ? 112 : 414))),
   };
   if (target.type === 'character' && !hadSortMenu) {
-    render('selection');
     render('chrome');
     render('context');
   } else render();
@@ -607,6 +943,17 @@ async function handleContextAction(actionName) {
     if (actionName === 'cancel-gallery-batch') return cancelGalleryBatchSelection();
   }
   if (menu.type === 'character') {
+    if (actionName === 'compare') {
+      if (menu.originGallery) {
+        state.activeGallery = menu.originGallery.activeGallery;
+        state.allGalleries = menu.originGallery.allGalleries;
+      }
+      if (!getActiveCharacter()) resetSelection();
+      render('selection');
+      toggleComparison(menu.id);
+      return;
+    }
+    bindCharacterGallery(menu.id);
     state.activeId = menu.id;
     state.focusContext = 'character';
     state.selectedVariantIndex = null;
@@ -632,7 +979,6 @@ const REORDERABLE_LISTS = [
     itemSelector: '.character-card',
     key: (item) => item.dataset.characterId,
     canStart: (event) => !event.target.closest('button'),
-    onStart: () => {},
     insertAfter: (event, dragged, target) => {
       const targetRect = target.getBoundingClientRect();
       const draggedRect = dragged.getBoundingClientRect();
@@ -668,7 +1014,7 @@ function installReorderDelegation() {
       if (items.length < 2) return;
       if (!config.canStart(event)) { event.preventDefault(); return; }
       reorderSession = { config, container, item, initialOrder: items.map(config.key), committed: false };
-      config.onStart(item);
+      config.onStart?.(item);
       event.dataTransfer.effectAllowed = 'move';
       event.dataTransfer.setData('text/plain', config.key(item));
       container.classList.add('is-reordering');
@@ -685,7 +1031,9 @@ function installReorderDelegation() {
     event.dataTransfer.dropEffect = 'move';
     const target = event.target.closest(config.itemSelector);
     if (!target || target === item) return;
+    const previousRects = captureReorderMotion(container, config.itemSelector);
     container.insertBefore(item, config.insertAfter(event, item, target) ? target.nextElementSibling : target);
+    animateReorderSiblings(container, item, previousRects);
   });
 
   app.addEventListener('drop', (event) => {
@@ -693,21 +1041,36 @@ function installReorderDelegation() {
     const { config, container, item } = reorderSession;
     if (event.target.closest(config.containerSelector) !== container) return;
     event.preventDefault();
-    if (!event.target.closest(config.itemSelector)) container.appendChild(item);
+    if (!event.target.closest(config.itemSelector)) {
+      const previousRects = captureReorderMotion(container, config.itemSelector);
+      container.appendChild(item);
+      animateReorderSiblings(container, item, previousRects);
+    }
     const order = [...container.querySelectorAll(config.itemSelector)].map(config.key);
     if (order.some((value, index) => value !== reorderSession.initialOrder[index])) {
       reorderSession.committed = true;
+      item.classList.remove('dragging');
+      item.classList.add('settling');
+      animateReorderSettle(item);
       config.commit(order);
-    } else render();
+    }
   });
 
   app.addEventListener('dragend', () => {
     if (!reorderSession) return;
-    const { container, item, committed } = reorderSession;
+    const { config, container, item, committed } = reorderSession;
+    const previousRects = committed ? null : captureReorderMotion(container, config.itemSelector);
     container.classList.remove('is-reordering');
-    item.classList.remove('dragging');
+    item.classList.remove('dragging', 'settling');
     reorderSession = null;
-    if (!committed) render();
+    if (!committed) {
+      const key = config.key(item);
+      render();
+      const nextContainer = app.querySelector(config.containerSelector);
+      const nextItem = [...(nextContainer?.querySelectorAll(config.itemSelector) || [])].find((candidate) => config.key(candidate) === key);
+      animateReorderSiblings(nextContainer, nextItem, previousRects);
+      animateReorderSettle(nextItem, previousRects?.get(item));
+    }
   });
 }
 
@@ -724,14 +1087,15 @@ async function saveCollectionOrder(orderedNames) {
 
 async function setSortMode(mode) {
   const gallery = getGallery();
-  state.sort = isSortMode(mode) ? mode : 'recent';
+  state.sort = isSortMode(mode) && (!state.allGalleries || mode !== 'custom') ? mode : 'recent';
   state.sortMenuOpen = false;
-  if (gallery && !state.preview) gallery.sortMode = state.sort;
+  if (!state.allGalleries && gallery && !state.preview) gallery.sortMode = state.sort;
   render();
-  if (!state.preview) await saveLibrary();
+  if (!state.allGalleries && !state.preview) await saveLibrary();
 }
 
 async function saveCustomCardOrder(orderedIds) {
+  if (state.allGalleries) return;
   const gallery = getGallery();
   if (!gallery || orderedIds.length < 2) return;
   const visibleIds = new Set(orderedIds);
@@ -750,6 +1114,7 @@ async function saveCustomCardOrder(orderedIds) {
 }
 
 async function cycleCardPortrait(characterId, delta) {
+  bindCharacterGallery(characterId);
   const character = getCharacters().find((item) => item.id === characterId);
   const count = character?.images?.length || 0;
   if (!character || count < 2) return;
@@ -779,20 +1144,28 @@ async function saveCharacterTitle(value) {
 }
 
 function startBatchSelection() {
-  if (state.preview || !visibleCharacters().length) return;
+  if (state.allGalleries || state.preview || !visibleCharacters().length) return;
+  const dockMotion = captureCommandDockMotion();
   state.batchMode = true;
   state.selectedCharacterIds.clear();
+  state.filterPanelOpen = false;
+  state.sortMenuOpen = false;
   cancelGalleryBatchSelection(false);
   state.activeId = null;
   state.focusContext = 'character';
   state.selectedVariantIndex = null;
   render();
+  animateCommandDockMotion(dockMotion);
 }
 
 function cancelBatchSelection(shouldRender = true) {
+  const dockMotion = shouldRender ? captureCommandDockMotion() : null;
   state.batchMode = false;
   state.selectedCharacterIds.clear();
-  if (shouldRender) render();
+  if (shouldRender) {
+    render();
+    animateCommandDockMotion(dockMotion);
+  }
 }
 
 function startGalleryBatchSelection(name) {
@@ -827,7 +1200,7 @@ function toggleGalleryBatchSelection(name, allowStart = false) {
 }
 
 function syncGalleryBatchSelection() {
-  const label = app.querySelector('.collection-nav .nav-label');
+  const label = app.querySelector('.nav-heading .nav-label');
   let count = label?.querySelector('.collection-batch-count');
   if (state.galleryBatchMode && state.selectedGalleryNames.size) {
     if (!count) {
@@ -845,7 +1218,8 @@ function syncGalleryBatchSelection() {
 }
 
 function toggleBatchSelection(id, allowStart = false) {
-  if (!id || state.preview) return;
+  if (!id || state.allGalleries || state.preview) return;
+  const dockMotion = captureCommandDockMotion();
   if (!state.batchMode) {
     if (!allowStart) return;
     const activeId = state.activeId;
@@ -859,12 +1233,13 @@ function toggleBatchSelection(id, allowStart = false) {
   }
   state.selectedCharacterIds.has(id) ? state.selectedCharacterIds.delete(id) : state.selectedCharacterIds.add(id);
   render();
+  animateCommandDockMotion(dockMotion);
   focusWithoutScroll(document.querySelector(`[data-character-id="${CSS.escape(id)}"]`));
 }
 
 function selectAllVisibleCharacters() {
   if (!state.batchMode) return;
-  const visibleIds = visibleCharacters().map((character) => character.id);
+  const visibleIds = visibleCharacters().slice(0, state.visibleLimit || 48).map((character) => character.id);
   const allSelected = visibleIds.every((id) => state.selectedCharacterIds.has(id));
   visibleIds.forEach((id) => allSelected ? state.selectedCharacterIds.delete(id) : state.selectedCharacterIds.add(id));
   render();
@@ -880,19 +1255,45 @@ function restoreSelectionFocus() {
   }
 }
 
+function saveLibraryWithToast() {
+  return saveLibrary()
+    .then((saved) => { if (saved) showToast('Archive saved.', 'success'); })
+    .catch((error) => showToast(readableError(error, 'The archive could not be saved.'), 'info'));
+}
+
 function action(name) {
+  if (state.liveLinkConsentPending && !['live-link-accept', 'live-link-decline'].includes(name)) return;
+  if (name === 'live-link-accept') return setLiveGameLinkChoice(true);
+  if (name === 'live-link-decline') return setLiveGameLinkChoice(false);
   const hadActiveMenu = Boolean(state.activeMenu);
   state.activeMenu = null;
   if (hadActiveMenu) render('chrome');
+  if (state.allGalleries && ['new-character', 'rename-gallery', 'delete-gallery', 'export'].includes(name)) {
+    activateGallery(state.activeGallery);
+    render();
+  }
   if (name === 'new-character') return showCharacterModal();
   if (name === 'new-gallery') return showGalleryModal();
+  if (name === 'edit-gallery-title') return startInlineGalleryRename();
+  if (name === 'edit-character-name') return startInlineCharacterNameRename();
   if (name === 'rename-gallery') return showRenameGalleryModal();
   if (name === 'delete-gallery') return showDeleteGalleryConfirmation();
   if (name === 'batch-select') return startBatchSelection();
   if (name === 'cancel-batch') return cancelBatchSelection();
   if (name === 'select-all-visible') return selectAllVisibleCharacters();
   if (name === 'delete-batch') return showBatchDeleteConfirmation();
-  if (name === 'close-inspector') { resetSelection(); return render('selection'); }
+  if (name === 'expand-comparison') {
+    if (comparisonRecords().length < 2) return;
+    state.comparisonExpanded = true;
+    renderComparison();
+    focusWithoutScroll(app.querySelector('[data-action="collapse-comparison"]'));
+    return;
+  }
+  if (name === 'collapse-comparison') return collapseComparison();
+  if (name === 'clear-comparison') return clearComparison();
+  if (name === 'close-inspector') return closeQuickLook();
+  if (name === 'previous-character') return navigateQuickLook(-1);
+  if (name === 'next-character') return navigateQuickLook(1);
   if (name === 'copy-dna') return copyDna();
   if (name === 'open-dna') return showDnaModal();
   if (name === 'undo-dna') return undoDnaChange();
@@ -902,12 +1303,25 @@ function action(name) {
   if (name === 'manage-record') return showManageModal();
   if (name === 'focus-search') { render(); document.querySelector('#search-input')?.focus(); return; }
   if (name === 'help-hint') return render();
-  if (name === 'view-cards') { state.view = 'cards'; return render(); }
-  if (name === 'view-table') { state.view = 'table'; return render(); }
-  if (name === 'open-folder') return desktop?.openFolder(state.dataDirectory);
-  if (name === 'save-library') return saveLibrary()
-    .then((saved) => { if (saved) showToast('Archive saved.', 'success'); })
-    .catch((error) => showToast(readableError(error, 'The archive could not be saved.'), 'info'));
+  if (name === 'toggle-game-dock') return setGameDockEnabled(!state.gameDockPreferences?.enabled);
+  if (name === 'toggle-live-link') return setLiveGameLinkEnabled(!state.gameDockPreferences?.liveLink?.enabled);
+  if (name === 'game-dock-help') return showGameDockHelp();
+  if (name === 'view-cards') { state.view = 'cards'; state.visibleLimit = 48; return render(); }
+  if (name === 'view-compact') { state.view = 'compact'; state.visibleLimit = 48; return render(); }
+  if (name === 'view-table') { state.view = 'table'; state.visibleLimit = 48; return render(); }
+  if (name === 'toggle-living') {
+    state.livingContact = !state.livingContact;
+    localStorage.setItem('ck3-living-contact', String(state.livingContact));
+    render();
+    focusWithoutScroll(app.querySelector('[data-action="toggle-living"]'));
+    return;
+  }
+  if (name === 'clear-gallery-search') { state.galleryQuery = ''; render(); document.querySelector('#collection-search-input')?.focus(); return; }
+  if (name === 'toggle-sidebar') { document.querySelector('.sidebar')?.classList.toggle('is-open'); return; }
+  if (name === 'open-folder') return desktop?.openFolder(state.dataDirectory).catch((error) => {
+    showToast(readableError(error, 'The archive folder could not be opened.'), 'info');
+  });
+  if (name === 'save-library') return saveLibraryWithToast();
   if (name === 'exit') return desktop?.quit();
   if (name === 'duplicate-shortcut') return duplicateSelectedCharacter();
   if (name === 'add-variant') return chooseImage();
@@ -925,7 +1339,7 @@ function action(name) {
   if (name === 'close-filters') { state.filterPanelOpen = false; return render(); }
   if (name === 'clear-filters') return clearFilters();
   if (name === 'clear-search') { state.query = ''; clearFilters(false); state.filterPanelOpen = false; render(); }
-  if (name === 'start-blank') { state.preview = false; state.galleries = [{ name: 'Default', characters: [] }]; state.activeGallery = 'Default'; resetSelection(); clearFilters(false); state.filterPanelOpen = false; state.sort = 'recent'; cancelBatchSelection(false); render(); }
+  if (name === 'start-blank') { leavePreviewLibrary(); clearFilters(false); state.filterPanelOpen = false; cancelBatchSelection(false); render(); }
 }
 
 function showToast(message, type = 'success') {
@@ -1002,9 +1416,11 @@ function runModalAction(actionName) {
 
 function installKeyboardShortcuts() {
   document.addEventListener('keydown', (event) => {
+    if (trapLiveLinkConsentFocus(event)) return;
     const command = event.ctrlKey || event.metaKey;
     const key = event.key.toLowerCase();
     const target = event.target;
+    const inComparisonTray = target instanceof Element && Boolean(target.closest('.comparison-tray'));
     const editingText = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target?.isContentEditable;
     const blockedByCapture = state.captureSession && ((command && ['n', 'f', 'd', 'e'].includes(key)) || event.key === 'F2' || (command && key === 'v' && !editingText));
     if (blockedByCapture) { event.preventDefault(); return; }
@@ -1044,12 +1460,10 @@ function installKeyboardShortcuts() {
     }
     if (command && key === 's') {
       event.preventDefault();
-      saveLibrary()
-        .then((saved) => { if (saved) showToast('Archive saved.', 'success'); })
-        .catch((error) => showToast(readableError(error, 'The archive could not be saved.'), 'info'));
+      saveLibraryWithToast();
       return;
     }
-    if (command && key === 'd') {
+    if (command && key === 'd' && !editingText) {
       event.preventDefault();
       duplicateSelectedCharacter();
       return;
@@ -1059,12 +1473,17 @@ function installKeyboardShortcuts() {
       exportCollection();
       return;
     }
-    if (event.key === 'F2') {
+    if (!state.modal && state.activeId && !editingText && !inComparisonTray && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+      event.preventDefault();
+      navigateQuickLook(event.key === 'ArrowLeft' ? -1 : 1);
+      return;
+    }
+    if (event.key === 'F2' && !editingText && !inComparisonTray) {
       event.preventDefault();
       showManageModal();
       return;
     }
-    if (event.key === 'Delete' && !editingText && !state.modal) {
+    if (event.key === 'Delete' && !editingText && !state.modal && !inComparisonTray) {
       event.preventDefault();
       if (state.galleryBatchMode) showGalleryBatchDeleteConfirmation();
       else if (state.batchMode) showBatchDeleteConfirmation();
@@ -1099,6 +1518,8 @@ function installKeyboardShortcuts() {
       else if (state.sortMenuOpen) { state.sortMenuOpen = false; render(); focusWithoutScroll(document.querySelector('[data-action="sort-menu"]')); }
       else if (state.batchMode) cancelBatchSelection();
       else if (state.galleryBatchMode) cancelGalleryBatchSelection();
+      else if (inComparisonTray && state.comparisonExpanded) { event.preventDefault(); collapseComparison(); }
+      else if (state.activeId) { event.preventDefault(); closeQuickLook(); }
     }
   });
 }
@@ -1149,12 +1570,9 @@ async function openClipboardFile(file) {
       if (!desktop) throw new Error('Animated clipboard portraits are only available in the desktop app.');
       return desktop.prepareImageData(dataUrl);
     }
-    const dimensions = await new Promise((resolve, reject) => {
-      const image = new Image();
-      image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight });
-      image.onerror = reject;
-      image.src = dataUrl;
-    });
+    const bitmap = await createImageBitmap(file);
+    const dimensions = { width: bitmap.width, height: bitmap.height };
+    bitmap.close();
     return { dataUrl, ...dimensions };
   });
   if (source) openClipboardSource(source, target);
@@ -1179,28 +1597,38 @@ async function boot() {
   installClipboardPasteHandler();
   desktop?.onPasteImage(() => { void pasteClipboardPortrait(); });
   desktop?.onCaptureToggle((sessionId) => toggleLiveCapture(sessionId));
+  installGameDockBridge();
   let loaded = null;
   let loadError = null;
   try { loaded = desktop ? await desktop.load() : null; } catch (error) { loadError = error; }
   if (loaded?.galleries) {
     state.galleries = loaded.galleries.map((gallery) => ({ ...gallery, characters: gallery.characters.map(normalizedCharacter) }));
+    state.previewArchive = null;
     state.dataDirectory = loaded.dataDirectory;
     state.activeGallery = state.galleries[0]?.name || 'Default';
     state.sort = gallerySortMode();
     if (!state.galleries.some((gallery) => gallery.characters.length)) {
       state.preview = true;
+      state.previewArchive = state.galleries;
       state.galleries = [{ name: window.demoLibrary.name, characters: window.demoLibrary.characters.map((character) => ({ ...character, images: [] })) }];
       state.activeGallery = window.demoLibrary.name;
       state.sort = 'recent';
     }
   } else {
     state.preview = true;
+    state.previewArchive = [{ name: 'Default', characters: [] }];
     state.galleries = [{ name: window.demoLibrary.name, characters: window.demoLibrary.characters.map((character) => ({ ...character, images: [] })) }];
     state.activeGallery = window.demoLibrary.name;
   }
   const startupWarning = loaded?.warning || (loadError ? readableError(loadError, 'The archive could not be loaded. Start with a new archive or restore the data file.') : null);
   state.startupWarning = startupWarning || '';
+  syncGameDockLibrary();
+  if (desktop?.getGameDockPreferences) {
+    try { state.gameDockPreferences = await desktop.getGameDockPreferences(); } catch { /* Keep the safe, disabled default. */ }
+  }
   render();
+  state.libraryReady = true;
+  receiveGameDockPreferences(state.gameDockPreferences);
   if (startupWarning) requestAnimationFrame(() => showToast(startupWarning, 'info'));
 }
 

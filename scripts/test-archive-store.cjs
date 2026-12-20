@@ -21,9 +21,40 @@ async function main() {
     await fs.writeFile(path.join(root, 'galleries.json'), JSON.stringify({ invalid: true }));
     const invalidRoot = await ensureArchive(root, { now: () => 123457 });
     assert.deepEqual(invalidRoot.galleries, [{ name: 'Default', characters: [] }]);
+
+    const invalidShape = [{ name: 'Default', records: [] }];
+    await fs.writeFile(path.join(root, 'galleries.json'), JSON.stringify(invalidShape));
+    const invalidCollections = await ensureArchive(root, { now: () => 123458 });
+    assert.deepEqual(invalidCollections.galleries, [{ name: 'Default', characters: [] }]);
+    assert.match(invalidCollections.warning, /recovery copy/);
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, 'galleries.json.corrupt-123458'), 'utf8')), invalidShape);
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, 'galleries.json'), 'utf8')), [{ name: 'Default', characters: [] }]);
+    await assert.rejects(saveArchive(root, invalidShape), /valid collections/);
+    await assert.rejects(saveArchive(root, [{ name: 'Broken character', characters: [{}] }]), /valid collections/);
+
     await saveArchive(root, [{ name: 'Saved', characters: [] }]);
     assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, 'galleries.json'), 'utf8')), [{ name: 'Saved', characters: [] }]);
-    console.log('Archive store test passed: fresh setup, corrupt-file recovery, invalid-root recovery, warnings, and atomic saves.');
+
+    const longName = [{ name: 'L'.repeat(121), characters: [] }, { name: 'Court', characters: [] }];
+    await fs.writeFile(path.join(root, 'galleries.json'), JSON.stringify(longName));
+    const capped = await ensureArchive(root);
+    assert.equal(capped.galleries[0].name, 'L'.repeat(120), 'Collections beyond the shared name limit are shortened on load.');
+    assert.equal(capped.galleries[1].name, 'Court');
+    assert.match(capped.warning, /120 characters/);
+    assert.equal(capped.recoveryFile, null, 'A valid archive is not quarantined over a long name.');
+
+    const sharedPrefix = 'N'.repeat(120);
+    const collidingNames = [
+      { name: `${sharedPrefix}a`, characters: [{ id: 'a', name: 'Record A' }] },
+      { name: `${sharedPrefix}b`, characters: [{ id: 'b', name: 'Record B' }] },
+    ];
+    await fs.writeFile(path.join(root, 'galleries.json'), JSON.stringify(collidingNames));
+    const unique = await ensureArchive(root);
+    assert.equal(new Set(unique.galleries.map((gallery) => gallery.name.toLowerCase())).size, 2, 'Name capping cannot merge two collection identities.');
+    assert.ok(unique.galleries.every((gallery) => gallery.name.length <= 120));
+    assert.equal(unique.galleries[0].characters[0].id, 'a');
+    assert.equal(unique.galleries[1].characters[0].id, 'b');
+    console.log('Archive store test passed: fresh setup, corrupt-file recovery, invalid-root recovery, warnings, unique name capping, and atomic saves.');
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

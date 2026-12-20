@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { parseGIF, decompressFrames } = require('gifuct-js');
 const { GIFEncoder, applyPalette, quantize } = require('gifenc');
-const { PALETTE_SAMPLE_FRAMES, inspectPortraitSource, processPortraitCrop } = require('../electron/portrait-processor.cjs');
+const { MAX_DECODED_MEMORY_BYTES, PALETTE_SAMPLE_FRAMES, inspectPortraitSource, processPortraitCrop } = require('../electron/portrait-processor.cjs');
 
 function arrayBufferFor(buffer) {
   return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
@@ -76,6 +76,22 @@ function transparentAnimationFixture() {
   return Buffer.from(gif.bytes());
 }
 
+function unsampledTransparencyFixture() {
+  const gif = GIFEncoder();
+  for (let index = 0; index < 25; index += 1) {
+    const rgba = new Uint8Array(2 * 2 * 4);
+    for (let offset = 0; offset < rgba.length; offset += 4) rgba.set([255, 0, 0, 255], offset);
+    if (index === 12) rgba.set([0, 0, 0, 0], 0);
+    const palette = quantize(rgba, 256, { format: 'rgba4444', oneBitAlpha: true });
+    const transparentIndex = palette.findIndex((color) => color[3] === 0);
+    gif.writeFrame(applyPalette(rgba, palette, 'rgba4444'), 2, 2, {
+      palette, delay: 40, repeat: 0, transparent: transparentIndex >= 0, transparentIndex, dispose: 2,
+    });
+  }
+  gif.finish();
+  return Buffer.from(gif.bytes());
+}
+
 function invalidFrameDescriptorFixture() {
   const input = animatedFixture();
   const descriptor = input.indexOf(0x2c);
@@ -99,6 +115,8 @@ async function main() {
   assert.equal(source.frames, 2);
   assert.deepEqual(source.delay, [80, 120]);
   assert.equal(source.loop, 2);
+  assert.equal(MAX_DECODED_MEMORY_BYTES, 256 * 1024 * 1024);
+  assert.ok(source.estimatedMemoryBytes < MAX_DECODED_MEMORY_BYTES);
 
   const output = await processPortraitCrop(input, { x: 1, y: 0, size: 3 });
   assert.equal(output.extension, '.gif');
@@ -115,6 +133,11 @@ async function main() {
   assert.ok(imageFrames.slice(1).every((frame) => !frame.image.descriptor.lct.exists), 'Cropped GIF frames should share the global palette.');
   assert.equal(PALETTE_SAMPLE_FRAMES, 24);
 
+  const boundaryOutput = await processPortraitCrop(input, { x: 1, y: 0, size: 3 }, { maxDecodedMemoryBytes: source.estimatedMemoryBytes });
+  assert.deepEqual(boundaryOutput.data, output.data, 'Preflight must not change accepted GIF bytes or visual quality.');
+  await assert.rejects(() => inspectPortraitSource(input, { maxDecodedMemoryBytes: source.estimatedMemoryBytes - 1 }), /decoded working memory.*limit/i);
+  await assert.rejects(() => processPortraitCrop(input, { x: 1, y: 0, size: 3 }, { maxDecodedMemoryBytes: source.estimatedMemoryBytes - 1 }), /decoded working memory.*limit/i);
+
   const transparentOutput = await processPortraitCrop(transparentFixture(), { x: 0, y: 0, size: 2 });
   const transparentFrames = decompressFrames(parseGIF(arrayBufferFor(transparentOutput.data)), true);
   assert.ok([...transparentFrames[0].patch].some((_, index) => index % 4 === 3 && transparentFrames[0].patch[index] === 0), 'Transparent GIF pixels should remain transparent after cropping.');
@@ -124,6 +147,12 @@ async function main() {
 
   const transparentAnimationOutput = await processPortraitCrop(transparentAnimationFixture(), { x: 0, y: 0, size: 2 });
   assert.deepEqual(parseGIF(arrayBufferFor(transparentAnimationOutput.data)).frames.filter((frame) => frame.image).map((frame) => frame.gce?.extras.disposal), [2, 2]);
+
+  const unsampledTransparentOutput = await processPortraitCrop(unsampledTransparencyFixture(), { x: 0, y: 0, size: 2 });
+  const unsampledTransparentFrames = decompressFrames(parseGIF(arrayBufferFor(unsampledTransparentOutput.data)), true);
+  assert.equal(unsampledTransparentFrames.length, 25);
+  assert.equal(unsampledTransparentFrames[12].patch[3], 0, 'Transparency on a frame skipped by palette sampling is preserved.');
+  assert.ok(unsampledTransparentFrames.every((frame, index) => index === 12 || frame.patch[3] === 255), 'Other animation frames remain opaque.');
 
   await assert.rejects(() => inspectPortraitSource(input, { maxBytes: input.length - 1 }), /50 MB|file-size limit/i);
   await assert.rejects(() => inspectPortraitSource(input, { maxFrames: 1 }), /300 frames|frame limit/i);

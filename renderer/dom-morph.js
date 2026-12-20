@@ -30,8 +30,10 @@ function morphKey(node) {
   if (node.nodeType !== Node.ELEMENT_NODE) return null;
   return node.id
     || node.getAttribute('data-character-id')
+    || node.getAttribute('data-compare-id')
     || node.getAttribute('data-gallery')
-    || node.getAttribute('data-variant');
+    || node.getAttribute('data-variant')
+    || (node.hasAttribute('data-load-more') ? `load-more:${node.dataset.loadMore}` : null);
 }
 
 function sameMorphIdentity(a, b) {

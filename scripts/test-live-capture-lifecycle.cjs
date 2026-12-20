@@ -61,6 +61,10 @@ function createHarness() {
     getActiveCharacter: () => characters.find((character) => character.id === context.state.activeId),
     getGallery: () => context.state.galleries.find((gallery) => gallery.name === context.state.activeGallery),
     hasMaximumPortraits: () => false,
+    characterForPortraitTarget: (target) => context.state.galleries.find((gallery) => gallery.name === target?.galleryName)?.characters.find((character) => character.id === target?.characterId) || null,
+    dockBusyError: () => new Error('Another capture is active.'),
+    publishDockState: async (patch) => { context.dockPatches = context.dockPatches || []; context.dockPatches.push(patch); return true; },
+    HTMLMediaElement: { HAVE_CURRENT_DATA: 2 },
     readableError: (error, fallback) => error?.message || fallback,
     appendPortrait: async () => true,
     showToast() {},
@@ -91,7 +95,7 @@ function createHarness() {
   };
   vm.createContext(context);
   const source = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'live-capture.js'), 'utf8');
-  vm.runInContext(`${source}; globalThis.showLiveCaptureModalForTest = showLiveCaptureModal; globalThis.selectLiveCaptureSourceForTest = selectLiveCaptureSource; globalThis.startLiveCaptureRecordingForTest = startLiveCaptureRecording; globalThis.toggleLiveCaptureForTest = toggleLiveCapture; globalThis.finishLiveCaptureForTest = finishLiveCapture; globalThis.completeLiveCaptureDecisionForTest = completeLiveCaptureDecision; globalThis.cleanupLiveCapturePreviewForTest = cleanupLiveCapturePreview; globalThis.setLiveCaptureLoopSearchSecondsForTest = setLiveCaptureLoopSearchSeconds; globalThis.liveCaptureMatchingStatusForTest = liveCaptureMatchingStatus;`, context);
+  vm.runInContext(`${source}; globalThis.showLiveCaptureModalForTest = showLiveCaptureModal; globalThis.selectLiveCaptureSourceForTest = selectLiveCaptureSource; globalThis.startLiveCaptureRecordingForTest = startLiveCaptureRecording; globalThis.toggleLiveCaptureForTest = toggleLiveCapture; globalThis.finishLiveCaptureForTest = finishLiveCapture; globalThis.stopLiveCaptureRecordingForTest = stopLiveCaptureRecording; globalThis.completeLiveCaptureDecisionForTest = completeLiveCaptureDecision; globalThis.cleanupLiveCapturePreviewForTest = cleanupLiveCapturePreview; globalThis.setLiveCaptureLoopSearchSecondsForTest = setLiveCaptureLoopSearchSeconds; globalThis.liveCaptureMatchingStatusForTest = liveCaptureMatchingStatus; globalThis.startDockLiveCaptureForTest = startDockLiveCapture; globalThis.updateDockCaptureCropForTest = updateDockCaptureCrop; globalThis.resetDockCaptureCropForTest = resetDockCaptureCrop; globalThis.startDockCursorlessCaptureForTest = startDockCursorlessCapture; globalThis.stopDockCursorlessCaptureForTest = stopDockCursorlessCapture; globalThis.drawDockCursorlessSnapshotForTest = drawDockCursorlessSnapshot; globalThis.drawLiveCaptureFrameForTest = drawLiveCaptureFrame;`, context);
   return { cancelledAnimationFrames, clearedIntervals, completions, context, finishCalls, intervals, releases, statuses, timeouts };
 }
 
@@ -194,6 +198,16 @@ async function main() {
   assert.equal(completions.at(-1).outcome.state, 'saved');
   assert.equal(context.state.captureSession, null);
 
+  const failedFinalise = captureSession();
+  failedFinalise.encodedFrames = 1;
+  let failedFinaliseClosed = 0;
+  failedFinalise.encoder = { close() { failedFinaliseClosed += 1; } };
+  failedFinalise.loopProcessor = { finalize: async () => { throw new Error('Synthetic loop finalisation failure'); } };
+  await assert.rejects(context.stopLiveCaptureRecordingForTest(failedFinalise), /Synthetic loop finalisation failure/);
+  assert.equal(failedFinaliseClosed, 1, 'A rejected loop finalisation still closes the native encoder.');
+  assert.equal(failedFinalise.encoder, null);
+  assert.equal(failedFinalise.loopProcessor, null);
+
   const encoderStartup = deferred();
   context.createLiveCaptureEncoder = () => encoderStartup.promise;
   const staleStartup = captureSession();
@@ -293,9 +307,172 @@ async function main() {
   assert.equal(generationCapture.previewResources, newResources);
   assert.equal(generationCapture.outputFrameRequest, 9);
 
+  let dockListedHwnd = '';
+  let automaticallySelected = '';
+  context.desktop.listCaptureSources = async (hwnd) => { dockListedHwnd = hwnd; return [{ id: 'window:42:0' }]; };
+  context.selectLiveCaptureSource = async (sourceId) => {
+    automaticallySelected = sourceId;
+    const capture = context.state.captureSession;
+    capture.phase = 'ready';
+    capture.video = { videoWidth: 1600, videoHeight: 900 };
+    capture.crop = { x: 350, y: 0, size: 900 };
+  };
+  await context.startDockLiveCaptureForTest({ draftId: 'dock-draft', characterId: 'character-1', galleryName: 'Test Gallery', gameHwnd: '42' }, '42');
+  assert.equal(dockListedHwnd, '42');
+  assert.equal(automaticallySelected, 'window:42:0');
+  assert.equal(context.state.captureSession.dock, true);
+  assert.equal(context.state.captureSession.dockDraftId, 'dock-draft');
+
+  Object.assign(context, require('../renderer/capture-geometry.js'));
+  context.updateDockCaptureCropForTest({ centerX: .25, centerY: .5, size: .25 });
+  assert.deepEqual({ ...context.state.captureSession.crop }, { x: 288, y: 338, size: 225 });
+  context.resetDockCaptureCropForTest();
+  assert.deepEqual({ ...context.state.captureSession.crop }, { x: 350, y: 0, size: 900 });
+  assert.equal(context.dockPatches.at(-1).sourceSize.width, 1600);
+
+  const dockSelection = captureSession();
+  dockSelection.dock = true;
+  dockSelection.dockDraftId = 'dock-draft';
+  dockSelection.gameHwnd = '42';
+  context.state.captureSession = dockSelection;
+  let armArguments = null;
+  context.desktop.armCapture = async (...args) => { armArguments = args; return { sessionId: 'dock-session', shortcut: args[1] }; };
+  const dockTrack = { addEventListener() {}, stop() {} };
+  context.navigator.mediaDevices.getDisplayMedia = async () => ({ getTracks: () => [dockTrack], getVideoTracks: () => [dockTrack] });
+  context.initializeDockCaptureWorkspace = (capture) => {
+    capture.video = { readyState: 2, videoWidth: 1600, videoHeight: 900 };
+    capture.crop = { x: 350, y: 0, size: 900 };
+  };
+  await context.selectLiveCaptureSourceForTest('source-1');
+  assert.equal(armArguments[2].dockDraftId, 'dock-draft');
+  assert.equal(armArguments[2].gameHwnd, '42');
+  assert.equal(dockSelection.phase, 'ready');
+  assert.equal(statuses.at(-1).status.state, 'armed');
+
+  const originalCreateElement = context.document.createElement;
+  const paintedFrames = [];
+  context.document.createElement = () => ({
+    width: 0,
+    height: 0,
+    getContext: () => ({
+      createImageData: (width, height) => ({ data: new Uint8ClampedArray(width * height * 4) }),
+      putImageData: (image, x, y) => paintedFrames.push({ image, x, y }),
+    }),
+  });
+  const nativeCapture = captureSession();
+  nativeCapture.dock = true;
+  nativeCapture.phase = 'starting-recording';
+  nativeCapture.sessionId = 'cursorless-session';
+  nativeCapture.crop = { x: 350, y: 0, size: 900 };
+  nativeCapture.recordingCrop = { ...nativeCapture.crop };
+  nativeCapture.video = { readyState: 2, videoWidth: 1600, videoHeight: 900 };
+  const encodedDraws = [];
+  nativeCapture.canvas = { getContext: () => ({ drawImage: (...args) => encodedDraws.push(args) }) };
+  context.state.captureSession = nativeCapture;
+  let cursorlessListener = null;
+  let cursorlessCleanupCalls = 0;
+  let cursorlessStartArguments = null;
+  const cursorlessStops = [];
+  context.desktop.onCursorlessCaptureFrame = (callback) => { cursorlessListener = callback; return () => { cursorlessCleanupCalls += 1; }; };
+  context.desktop.startCursorlessCapture = async (...args) => {
+    cursorlessStartArguments = args;
+    const pixels = new Uint8Array(450 * 450 * 4);
+    pixels.set([30, 20, 10, 255], 0);
+    cursorlessListener(args[0], { pixels: pixels.buffer, sequence: 1 });
+    return { width: 450, height: 450 };
+  };
+  context.desktop.stopCursorlessCapture = async (sessionId) => { cursorlessStops.push(sessionId); return true; };
+  await context.startDockCursorlessCaptureForTest(nativeCapture);
+  assert.equal(cursorlessStartArguments[0], 'cursorless-session');
+  assert.deepEqual({ ...cursorlessStartArguments[1] }, nativeCapture.crop);
+  assert.equal(nativeCapture.recordingCursorless, true);
+  assert.equal(paintedFrames.length, 1);
+  assert.deepEqual([...paintedFrames[0].image.data.subarray(0, 4)], [30, 20, 10, 255]);
+  assert.equal(context.drawLiveCaptureFrameForTest(nativeCapture), true);
+  assert.equal(encodedDraws[0][0], nativeCapture.cursorlessCanvas, 'The encoder reads the cursor-free canvas instead of the Chromium video.');
+  await context.stopDockCursorlessCaptureForTest(nativeCapture);
+  assert.equal(cursorlessCleanupCalls, 1);
+  assert.deepEqual(cursorlessStops, ['cursorless-session']);
+  cursorlessListener('cursorless-session', { pixels: new ArrayBuffer(450 * 450 * 4), sequence: 2 });
+  assert.equal(paintedFrames.length, 1, 'A late native frame cannot repaint a stopped capture.');
+  await context.stopDockCursorlessCaptureForTest(nativeCapture);
+  assert.deepEqual(cursorlessStops, ['cursorless-session'], 'Native shutdown is idempotent.');
+
+  const snapshotCapture = captureSession();
+  snapshotCapture.dock = true;
+  snapshotCapture.phase = 'ready';
+  snapshotCapture.sessionId = 'cursorless-snapshot';
+  snapshotCapture.crop = { x: 350, y: 0, size: 900 };
+  snapshotCapture.video = { readyState: 2, videoWidth: 1600, videoHeight: 900 };
+  snapshotCapture.canvas = { getContext: () => ({ drawImage: (...args) => encodedDraws.push(args) }) };
+  context.state.captureSession = snapshotCapture;
+  context.drawLiveCaptureFrame = context.drawLiveCaptureFrameForTest;
+  const drawsBeforeSnapshot = encodedDraws.length;
+  assert.equal(await context.drawDockCursorlessSnapshotForTest(snapshotCapture), true);
+  assert.equal(cursorlessStartArguments[0], 'cursorless-snapshot');
+  assert.deepEqual({ ...cursorlessStartArguments[1] }, snapshotCapture.crop);
+  assert.equal(encodedDraws.length, drawsBeforeSnapshot + 1);
+  assert.notEqual(encodedDraws.at(-1)[0], snapshotCapture.video, 'The PNG is painted from the native cursor-free canvas, never the cursored video.');
+  assert.equal(encodedDraws.at(-1)[0].width, 450);
+  assert.equal(snapshotCapture.recordingCursorless, false);
+  assert.equal(snapshotCapture.cursorlessCanvas, null);
+  assert.equal(cursorlessStops.at(-1), 'cursorless-snapshot', 'The native frame worker stops immediately after the snapshot.');
+
+  const workingCursorlessStart = context.desktop.startCursorlessCapture;
+  const failedSnapshot = captureSession();
+  failedSnapshot.dock = true;
+  failedSnapshot.phase = 'ready';
+  failedSnapshot.sessionId = 'cursorless-failed-snapshot';
+  failedSnapshot.crop = { x: 350, y: 0, size: 900 };
+  failedSnapshot.video = { readyState: 2, videoWidth: 1600, videoHeight: 900 };
+  failedSnapshot.canvas = { getContext: () => ({ drawImage: (...args) => encodedDraws.push(args) }) };
+  context.state.captureSession = failedSnapshot;
+  context.desktop.startCursorlessCapture = async () => { throw new Error('Synthetic cursor-free failure'); };
+  const drawsBeforeFailure = encodedDraws.length;
+  await assert.rejects(context.drawDockCursorlessSnapshotForTest(failedSnapshot), /Synthetic cursor-free failure/);
+  assert.equal(encodedDraws.length, drawsBeforeFailure, 'A failed native snapshot cannot fall back to the cursor-containing video.');
+  context.desktop.startCursorlessCapture = workingCursorlessStart;
+  context.state.captureSession = null;
+  context.document.createElement = originalCreateElement;
+
+  context.state.captureSession = null;
+  const stalledSources = deferred();
+  context.desktop.listCaptureSources = () => stalledSources.promise;
+  const listingController = new AbortController();
+  const stalledStartup = context.startDockLiveCaptureForTest({ draftId: 'stalled-draft', characterId: 'character-1', galleryName: 'Test Gallery', gameHwnd: '42' }, '42', { signal: listingController.signal });
+  listingController.abort();
+  await assert.rejects(stalledStartup, { name: 'AbortError' });
+  stalledSources.resolve([{ id: 'window:42:0' }]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(context.state.captureSession.dockDraftId, 'stalled-draft', 'A late source listing cannot replace the cancelled session.');
+  context.state.captureSession = null;
+
+  const lateArm = deferred();
+  const armController = new AbortController();
+  const cancelledSelection = captureSession();
+  cancelledSelection.dock = true;
+  cancelledSelection.dockDraftId = 'stalled-draft';
+  cancelledSelection.gameHwnd = '42';
+  cancelledSelection.startupDeadline = Date.now() + 15_000;
+  cancelledSelection.startupSignal = armController.signal;
+  context.state.captureSession = cancelledSelection;
+  context.desktop.armCapture = () => lateArm.promise;
+  const cancelledArm = context.selectLiveCaptureSourceForTest('source-1');
+  armController.abort();
+  await cancelledArm;
+  lateArm.resolve({ sessionId: 'late-arm-after-cancel', shortcut: 'CommandOrControl+Alt+G' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(releases.includes('late-arm-after-cancel'), 'An armed session arriving after Cancel is released.');
+
   const appSource = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
   assert.match(appSource, /if \(state\.modal\) \{ event\.preventDefault\(\); runModalAction\('close-modal'\); \}/);
-  console.log('Live capture lifecycle test passed: stale listings are ignored, source selection is single-flight, late streams stop, accepted and dropped frames are accurate, stale encoder work is isolated, and Escape uses modal cleanup.');
+
+  const mainSource = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.cjs'), 'utf8');
+  assert.match(mainSource, /!\['starting', 'armed'\]\.includes\(capture\.phase\)/, 'The native cursor-free source accepts both armed snapshots and starting recordings.');
+  assert.match(mainSource, /event\.sender\.setBackgroundThrottling\(false\);\s+if \(dockContext\)/, 'App capture must keep its recording timer at full rate while CK3 owns focus.');
+  assert.match(mainSource, /if \(released && capture\?\.ownerWebContentsId === mainWindowWebContentsId\) \{\s+mainWindow\?\.webContents\.setBackgroundThrottling\(true\);\s+\}/, 'Every completed app or dock capture must restore normal throttling.');
+  assert.match(mainSource, /if \(ownerWebContentsId === mainWindowWebContentsId\) mainWindow\?\.webContents\.setBackgroundThrottling\(true\);/, 'Renderer teardown must restore normal throttling for app and dock captures.');
+  console.log('Live capture lifecycle test passed: stale work isolation, background capture timing, abortable dock startup, late resource cleanup, accurate recording, and modal cleanup.');
 }
 
 main().catch((error) => { console.error(error); process.exitCode = 1; });

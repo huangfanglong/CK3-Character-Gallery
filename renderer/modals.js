@@ -1,3 +1,44 @@
+function showLiveGameLinkConsent() {
+  if (!desktop?.setLiveGameLinkChoice || state.gameDockPreferences?.liveLink?.decision !== 'undecided') return;
+  state.liveLinkConsentPending = true;
+  state.activeMenu = null;
+  state.modal = `<div class="modal-backdrop live-link-backdrop"><div class="modal live-link-consent" role="dialog" aria-modal="true" aria-labelledby="live-link-title" aria-describedby="live-link-description"><div class="live-link-emblem" aria-hidden="true"><span>B</span><i></i><span>CK3</span></div><p class="eyebrow">OPTIONAL · LIVE GAME LINK</p><h2 id="live-link-title">Allow the app to link with your game?</h2><p class="modal-copy" id="live-link-description">Create a portrait or apply DNA straight from the game window using the in-game dock overlay, without having to switch tabs.</p><div class="live-link-permissions"><p><strong>Only when you choose an action</strong><span>Reads the CK3 process to Import a character straight into the app. Write access for Apply DNA to the selected character in-game or Undo.</span></p></div><p class="live-link-caveat">Game updates or modded gene catalogs may be incompatible.</p><div class="modal-actions"><button class="outline-button" data-action="live-link-decline">Keep off</button><button class="primary-button" data-action="live-link-accept" autofocus>Enable Live Game Link ${icon('arrow')}</button></div><p class="live-link-choice-note">You can toggle this feature ON/OFF in File → Live Game Link.</p></div></div>`;
+  render('modal');
+  focusWithoutScroll(document.querySelector('[data-action="live-link-accept"]'));
+}
+
+function receiveGameDockPreferences(preferences) {
+  if (!preferences || typeof preferences !== 'object') return;
+  state.gameDockPreferences = preferences;
+  if (preferences.liveLink?.decision === 'undecided') {
+    renderChrome();
+    if (state.libraryReady) showLiveGameLinkConsent();
+    return;
+  }
+  if (state.liveLinkConsentPending) {
+    state.liveLinkConsentPending = false;
+    state.modal = null;
+    render();
+  } else renderChrome();
+}
+
+function trapLiveLinkConsentFocus(event) {
+  if (!state.liveLinkConsentPending) return false;
+  const dialog = document.querySelector('.live-link-consent');
+  const controls = [...(dialog?.querySelectorAll('button:not(:disabled)') || [])];
+  if (event.key === 'Tab' && controls.length) {
+    event.preventDefault();
+    const index = controls.indexOf(document.activeElement);
+    const next = event.shiftKey ? (index <= 0 ? controls.length - 1 : index - 1) : (index + 1) % controls.length;
+    controls[next].focus();
+  } else if (event.key !== 'Tab') {
+    const button = event.target instanceof Element ? event.target.closest('.live-link-consent button:not(:disabled)') : null;
+    if (button && (event.key === 'Enter' || event.key === ' ')) button.click();
+    event.preventDefault();
+  }
+  return true;
+}
+
 function showCharacterModal(portraitSource = null, dnaSource = null) {
   state.pendingPortraitSource = portraitSource;
   state.pendingDnaSource = dnaSource;
@@ -14,14 +55,14 @@ function showCharacterModal(portraitSource = null, dnaSource = null) {
 }
 
 function showGalleryModal() {
-  state.modal = `<div class="modal-backdrop"><div class="modal"><button class="modal-close" data-action="close-modal">${icon('close')}</button><p class="eyebrow">NEW COLLECTION</p><h2>Add a new collection</h2><label class="modal-label">Collection name<input id="modal-gallery-name" autofocus placeholder="e.g. The Baltic Court" /></label><div class="modal-actions"><button class="outline-button" data-action="close-modal">Cancel</button><button class="primary-button" data-action="create-gallery">Create collection ${icon('arrow')}</button></div></div></div>`;
+  state.modal = `<div class="modal-backdrop"><div class="modal"><button class="modal-close" data-action="close-modal">${icon('close')}</button><p class="eyebrow">NEW COLLECTION</p><h2>Add a new collection</h2><label class="modal-label">Collection name<input maxlength="${MAX_COLLECTION_NAME_LENGTH}" id="modal-gallery-name" autofocus placeholder="e.g. The Baltic Court" /></label><div class="modal-actions"><button class="outline-button" data-action="close-modal">Cancel</button><button class="primary-button" data-action="create-gallery">Create collection ${icon('arrow')}</button></div></div></div>`;
   render('modal'); document.querySelector('#modal-gallery-name')?.focus();
 }
 
 function showRenameGalleryModal() {
   const gallery = getGallery();
   if (!gallery || state.preview) return;
-  state.modal = `<div class="modal-backdrop"><div class="modal"><button class="modal-close" data-action="close-modal">${icon('close')}</button><p class="eyebrow">RENAME COLLECTION</p><h2>Rename ${escapeHtml(gallery.name)}</h2><label class="modal-label">Collection name<input id="rename-gallery-name" value="${escapeHtml(gallery.name)}" /></label><div class="modal-actions"><button class="outline-button" data-action="close-modal">Cancel</button><button class="primary-button" data-action="confirm-rename-gallery">Save name ${icon('check')}</button></div></div></div>`;
+  state.modal = `<div class="modal-backdrop"><div class="modal"><button class="modal-close" data-action="close-modal">${icon('close')}</button><p class="eyebrow">RENAME COLLECTION</p><h2>Rename ${escapeHtml(gallery.name)}</h2><label class="modal-label">Collection name<input maxlength="${MAX_COLLECTION_NAME_LENGTH}" id="rename-gallery-name" value="${escapeHtml(gallery.name)}" /></label><div class="modal-actions"><button class="outline-button" data-action="close-modal">Cancel</button><button class="primary-button" data-action="confirm-rename-gallery">Save name ${icon('check')}</button></div></div></div>`;
   render('modal'); document.querySelector('#rename-gallery-name')?.focus(); document.querySelector('#rename-gallery-name')?.select();
 }
 
@@ -45,7 +86,7 @@ function showGalleryBatchDeleteConfirmation() {
 
 function showImportModal(folder, suggestedName = '') {
   state.importFolder = folder;
-  state.modal = `<div class="modal-backdrop"><div class="modal"><button class="modal-close" data-action="close-modal">${icon('close')}</button><p class="eyebrow">IMPORT COLLECTION</p><h2>Bring in a court</h2><p class="modal-copy">Portraits, DNA, notes, and collection metadata will be copied into this archive. The original folder stays untouched.</p><label class="modal-label">Collection name<input id="modal-import-name" value="${escapeHtml(suggestedName)}" autofocus placeholder="e.g. House of Wessex" /></label><div class="modal-actions"><button class="outline-button" data-action="close-modal">Cancel</button><button class="primary-button" data-action="create-import">Import collection ${icon('arrow')}</button></div></div></div>`;
+  state.modal = `<div class="modal-backdrop"><div class="modal"><button class="modal-close" data-action="close-modal">${icon('close')}</button><p class="eyebrow">IMPORT COLLECTION</p><h2>Bring in a court</h2><p class="modal-copy">Portraits, DNA, notes, and collection metadata will be copied into this archive. The original folder stays untouched.</p><label class="modal-label">Collection name<input maxlength="${MAX_COLLECTION_NAME_LENGTH}" id="modal-import-name" value="${escapeHtml(suggestedName)}" autofocus placeholder="e.g. House of Wessex" /></label><div class="modal-actions"><button class="outline-button" data-action="close-modal">Cancel</button><button class="primary-button" data-action="create-import">Import collection ${icon('arrow')}</button></div></div></div>`;
   render('modal'); document.querySelector('#modal-import-name')?.focus();
 }
 
@@ -80,6 +121,9 @@ function showManageModal() {
   if (!character) return;
   state.modal = `<div class="modal-backdrop"><div class="modal"><button class="modal-close" data-action="close-modal">${icon('close')}</button><p class="eyebrow">MANAGE RECORD</p><h2>${escapeHtml(character.name)}</h2><label class="modal-label">Character name<input id="manage-name" value="${escapeHtml(character.name)}" /></label><button class="appearance-entry" data-action="customize-appearance">${icon('palette')}<span><strong>Customize appearance</strong><small>Name, title, and glow colors</small></span>${icon('arrow')}</button><button class="appearance-entry" data-action="capture-live-portrait"${state.preview ? ' disabled' : ''}>${icon('grid')}<span><strong>Capture live portrait</strong><small>Record an animated CK3 window portrait</small></span>${icon('arrow')}</button><div class="manage-actions"><button class="danger-text" data-action="delete-character">Delete record</button><button class="outline-button" data-action="transfer-character"${state.preview ? ' disabled' : ''}>Move / Copy</button><button class="outline-button" data-action="duplicate-character">Duplicate</button><button class="primary-button" data-action="rename-character">Save name ${icon('check')}</button></div></div></div>`;
   render('modal');
+  const input = document.querySelector('#manage-name');
+  focusWithoutScroll(input);
+  input?.select();
 }
 
 function showTransferCharacterModal(characterIds = [getActiveCharacter()?.id]) {
@@ -131,6 +175,11 @@ function showDnaOverwriteConfirmation(dna) {
 }
 
 async function handleModalAction(name) {
+  if (state.liveLinkConsentPending) {
+    if (name === 'live-link-accept') return setLiveGameLinkChoice(true);
+    if (name === 'live-link-decline') return setLiveGameLinkChoice(false);
+    return;
+  }
   if (name === 'close-modal') {
     releaseCropSource();
     if (state.captureSession) await releaseLiveCapture();
@@ -153,10 +202,13 @@ async function handleModalAction(name) {
     const dnaSource = state.pendingDnaSource;
     state.pendingPortraitSource = null;
     state.pendingDnaSource = null;
-    if (state.preview) { state.preview = false; state.galleries = [{ name: 'Default', characters: [] }]; state.activeGallery = 'Default'; state.sort = 'recent'; }
-    const character = { id: crypto.randomUUID(), name: nameValue, images: [], dna: dnaSource || '', tags: [], created: Date.now(), modified: Date.now() };
-    getGallery().characters.push(character); state.activeId = character.id; state.focusContext = 'character'; state.selectedVariantIndex = null; state.modal = null; cancelBatchSelection(false); render();
-    if (!(await saveLibrary())) { releaseCropSource(portraitSource); return; }
+    try {
+      await createCharacterRecord({ name: nameValue, dna: dnaSource || '', galleryName: state.preview ? '' : getGallery()?.name, select: true });
+    } catch (error) {
+      releaseCropSource(portraitSource);
+      showToast(readableError(error, 'The character could not be created.'), 'info');
+      return;
+    }
     if (portraitSource) { showCropModal(portraitSource); showToast('Record created. Position the clipboard portrait.', 'success'); }
     else if (dnaSource) showToast('Record created with clipboard DNA.', 'success');
     else showToast('Record created. Add a portrait when ready.', 'success');
@@ -170,12 +222,23 @@ async function handleModalAction(name) {
   if (name === 'create-gallery') {
     const input = document.querySelector('#modal-gallery-name'); const nameValue = input?.value.trim();
     if (!nameValue) return input?.focus();
-    if (state.galleries.some((gallery) => gallery.name.toLowerCase() === nameValue.toLowerCase())) { showToast('A collection with that name already exists.', 'info'); return input.focus(); }
-    state.galleries.push({ name: nameValue, characters: [] }); state.activeGallery = nameValue; resetSelection(); clearFilters(false); state.filterPanelOpen = false; state.sort = 'recent'; state.modal = null; cancelBatchSelection(false); render(); if (await saveLibrary()) showToast('Collection created.', 'success');
+    if (nameValue.length > MAX_COLLECTION_NAME_LENGTH) { showToast(`Collection names cannot exceed ${MAX_COLLECTION_NAME_LENGTH} characters.`, 'info'); input.focus(); input.select(); return; }
+    const destinations = state.preview ? localPreviewGalleries() : state.galleries;
+    if (destinations.some((gallery) => gallery.name.toLowerCase() === nameValue.toLowerCase())) { showToast('A collection with that name already exists.', 'info'); return input.focus(); }
+    const previewSnapshot = leavePreviewLibrary();
+    const created = { name: nameValue, characters: [] };
+    state.galleries.push(created); state.activeGallery = nameValue; state.allGalleries = false; resetSelection(); clearFilters(false); state.filterPanelOpen = false; state.sort = 'recent'; state.modal = null; cancelBatchSelection(false); render();
+    if (await saveLibrary()) showToast('Collection created.', 'success');
+    else if (previewSnapshot) {
+      state.galleries = state.galleries.filter((gallery) => gallery !== created);
+      restorePreviewLibrary(previewSnapshot);
+      render();
+    }
   }
   if (name === 'confirm-rename-gallery') {
     const gallery = getGallery(); const input = document.querySelector('#rename-gallery-name'); const value = input?.value.trim();
     if (!gallery || !value) return input?.focus();
+    if (value.length > MAX_COLLECTION_NAME_LENGTH) { showToast(`Collection names cannot exceed ${MAX_COLLECTION_NAME_LENGTH} characters.`, 'info'); input.focus(); input.select(); return; }
     if (state.galleries.some((item) => item !== gallery && item.name.toLowerCase() === value.toLowerCase())) { showToast('A collection with that name already exists.', 'info'); return input.focus(); }
     gallery.name = value; gallery.modified = Date.now(); state.activeGallery = value; state.modal = null; render(); if (await saveLibrary()) showToast('Collection renamed.', 'success');
   }
@@ -246,10 +309,19 @@ async function handleModalAction(name) {
   if (name === 'create-import') {
     const input = document.querySelector('#modal-import-name'); const nameValue = input?.value.trim();
     if (!nameValue || !state.importFolder) return input?.focus();
-    if (state.galleries.some((gallery) => gallery.name.toLowerCase() === nameValue.toLowerCase())) { showToast('A collection with that name already exists. Choose a different name to import it as a separate collection.', 'info'); return input.focus(); }
+    if (nameValue.length > MAX_COLLECTION_NAME_LENGTH) { showToast(`Collection names cannot exceed ${MAX_COLLECTION_NAME_LENGTH} characters.`, 'info'); input.focus(); input.select(); return; }
+    const destinations = state.preview ? localPreviewGalleries() : state.galleries;
+    if (destinations.some((gallery) => gallery.name.toLowerCase() === nameValue.toLowerCase())) { showToast('A collection with that name already exists. Choose a different name to import it as a separate collection.', 'info'); return input.focus(); }
     try {
       const imported = await desktop.importGallery(state.importFolder, nameValue);
-      state.galleries.push(imported); state.activeGallery = imported.name; resetSelection(); clearFilters(false); state.filterPanelOpen = false; state.sort = gallerySortMode(imported); state.modal = null; state.importFolder = null; state.preview = false; cancelBatchSelection(false); render(); if (await saveLibrary()) showToast('Collection imported into the archive.', 'success');
+      const previewSnapshot = leavePreviewLibrary();
+      state.galleries.push(imported); state.activeGallery = imported.name; state.allGalleries = false; resetSelection(); clearFilters(false); state.filterPanelOpen = false; state.sort = gallerySortMode(imported); state.modal = null; state.importFolder = null; cancelBatchSelection(false); render();
+      if (await saveLibrary()) showToast('Collection imported into the archive.', 'success');
+      else if (previewSnapshot) {
+        state.galleries = state.galleries.filter((gallery) => gallery !== imported);
+        restorePreviewLibrary(previewSnapshot);
+        render();
+      }
     } catch (error) { showToast(readableError(error, 'The collection could not be imported.'), 'info'); }
   }
   if (name === 'save-dna') {

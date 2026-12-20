@@ -8,12 +8,25 @@ const LIVE_CAPTURE_SHORTCUTS = [
 const LIVE_CAPTURE_CROP_STORAGE_KEY = 'ck3-live-capture-crops-v1';
 const LIVE_CAPTURE_LOOP_SEARCH_STORAGE_KEY = 'ck3-live-capture-loop-search-seconds-v1';
 
+function createLiveCaptureSession(character, galleryName, dock = null) {
+  return {
+    characterId: character.id, galleryName, sources: [], selectedSourceId: null, stream: null,
+    phase: 'loading', frames: 0, encodedFrames: 0, droppedFrames: 0, timer: null,
+    durationTimer: null, matchingTimer: null, sessionId: null, shortcut: LIVE_CAPTURE_SHORTCUTS[0][0],
+    loopSearchSeconds: savedLiveCaptureLoopSearchSeconds(), loopSearchDurationMs: 0, loopDeadline: 0,
+    crop: null, recordingCrop: null, canvas: null, outputCanvas: null, outputFrameRequest: null,
+    previewResizeObserver: null, previewResizeListener: null, previewResources: null, encoder: null,
+    loopProcessor: null, recordingError: null, drawMode: false,
+    ...(dock ? { dock: true, dockDraftId: dock.draftId, gameHwnd: dock.gameHwnd } : {}),
+  };
+}
+
 async function showLiveCaptureModal() {
   const character = getActiveCharacter();
   const gallery = getGallery();
   if (!character || !gallery || state.preview || state.captureSession) return;
   if (hasMaximumPortraits(character)) return showToast(`This character already has ${MAX_PORTRAIT_VARIANTS} portrait variants.`, 'info');
-  state.captureSession = { characterId: character.id, galleryName: gallery.name, sources: [], selectedSourceId: null, stream: null, phase: 'loading', frames: 0, encodedFrames: 0, droppedFrames: 0, timer: null, durationTimer: null, matchingTimer: null, sessionId: null, shortcut: LIVE_CAPTURE_SHORTCUTS[0][0], loopSearchSeconds: savedLiveCaptureLoopSearchSeconds(), loopSearchDurationMs: 0, loopDeadline: 0, crop: null, recordingCrop: null, canvas: null, outputCanvas: null, outputFrameRequest: null, previewResizeObserver: null, previewResizeListener: null, previewResources: null, encoder: null, loopProcessor: null, recordingError: null, drawMode: false };
+  state.captureSession = createLiveCaptureSession(character, gallery.name);
   const capture = state.captureSession;
   renderLiveCaptureModal();
   try {
@@ -102,7 +115,7 @@ function liveCaptureNumberControl(input, target, label, disabled = '') {
 function renderLiveCaptureModal() {
   const capture = state.captureSession;
   if (!capture) return;
-  const sources = capture.sources.map((source) => `<button class="capture-source ${source.id === capture.selectedSourceId ? 'selected' : ''}" data-capture-source="${escapeHtml(source.id)}"><img src="${source.thumbnail}" alt=""/><span>${escapeHtml(source.name)}</span></button>`).join('');
+  const sources = capture.sources.map((source) => `<button class="capture-source ${source.id === capture.selectedSourceId ? 'selected' : ''}" data-capture-source="${escapeHtml(source.id)}"><img src="${escapeHtml(source.thumbnail)}" alt=""/><span>${escapeHtml(source.name)}</span></button>`).join('');
   const shortcutOptions = LIVE_CAPTURE_SHORTCUTS.map(([value, label]) => `<option value="${value}"${capture.shortcut === value ? ' selected' : ''}>${label}</option>`).join('');
   const canFrame = capture.phase === 'ready';
   const shortcutLocked = !['loading', 'select-source', 'empty', 'error'].includes(capture.phase);
@@ -155,58 +168,174 @@ function trapLiveCaptureFocus(event) {
   return false;
 }
 
+function dockCaptureStartupError(message, cancelled = false) {
+  const error = new Error(message);
+  if (cancelled) error.name = 'AbortError';
+  return error;
+}
+
+function dockCaptureCancelled(capture) {
+  return Boolean(capture?.dock && (capture.startupSignal?.aborted || state.captureSession !== capture));
+}
+
+function throwIfDockCaptureCancelled(capture) {
+  if (dockCaptureCancelled(capture)) throw dockCaptureStartupError('Quick add was cancelled. Any saved character is kept.', true);
+}
+
+/* Chromium and Windows normally answer these steps quickly, but neither API guarantees
+   settlement. Keep every startup wait cancellable and clean up a resource that arrives late. */
+function waitForDockCaptureStep(value, capture, timeoutMessage, onLateValue = null) {
+  if (!capture.dock) return Promise.resolve(value);
+  try { throwIfDockCaptureCancelled(capture); } catch (error) { return Promise.reject(error); }
+  const signal = capture.startupSignal;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      signal?.removeEventListener('abort', aborted);
+      error ? reject(error) : resolve(result);
+    };
+    const aborted = () => finish(dockCaptureStartupError('Quick add was cancelled. Any saved character is kept.', true));
+    const deadline = Number.isFinite(capture.startupDeadline) ? capture.startupDeadline : Date.now() + 15_000;
+    const remaining = Math.max(1, deadline - Date.now());
+    const timeout = setTimeout(() => finish(dockCaptureStartupError(timeoutMessage)), remaining);
+    signal?.addEventListener('abort', aborted, { once: true });
+    Promise.resolve(value).then((result) => {
+      if (settled || dockCaptureCancelled(capture)) onLateValue?.(result);
+      else finish(null, result);
+    }).catch((error) => finish(error));
+  });
+}
+
+async function startDockLiveCapture(workflow, gameHwnd, { signal = null, timeoutMs = 15_000 } = {}) {
+  const character = characterForPortraitTarget(workflow);
+  if (!character) throw new Error('The new character no longer exists.');
+  if (state.captureSession) throw dockBusyError();
+  if (hasMaximumPortraits(character)) throw new Error(`This character already has ${MAX_PORTRAIT_VARIANTS} portrait variants.`);
+  const capture = createLiveCaptureSession(character, workflow.galleryName, { draftId: workflow.draftId, gameHwnd });
+  capture.startupSignal = signal;
+  capture.startupDeadline = Date.now() + timeoutMs;
+  state.captureSession = capture;
+  const sources = await waitForDockCaptureStep(desktop.listCaptureSources(gameHwnd), capture, 'Windows did not provide the CK3 capture window in time.');
+  if (!sources.length) throw new Error('The detected CK3 window cannot be captured. Use windowed or borderless mode and keep it visible.');
+  capture.sources = sources;
+  capture.phase = 'select-source';
+  await selectLiveCaptureSource(sources[0].id);
+  throwIfDockCaptureCancelled(capture);
+  if (capture.error) throw new Error(capture.error);
+}
+
+function initializeDockCaptureWorkspace(capture) {
+  const workspace = document.createElement('div');
+  workspace.setAttribute('aria-hidden', 'true');
+  workspace.style.cssText = 'position:fixed;left:-10000px;top:0;width:16px;height:16px;opacity:0;pointer-events:none;overflow:hidden;';
+  const video = document.createElement('video');
+  video.autoplay = true;
+  video.muted = true;
+  video.playsInline = true;
+  const output = document.createElement('canvas');
+  output.width = 450;
+  output.height = 450;
+  workspace.append(video, output);
+  document.body.append(workspace);
+  capture.workspace = workspace;
+  capture.video = video;
+  capture.outputCanvas = output;
+  capture.canvas = output;
+  video.srcObject = capture.stream;
+  const loadCrop = () => {
+    if (!video.videoWidth || !video.videoHeight) return;
+    capture.crop = capture.crop
+      ? clampCaptureCrop(capture.crop, video.videoWidth, video.videoHeight)
+      : savedLiveCaptureCrop(video.videoWidth, video.videoHeight) || defaultCaptureCrop(video.videoWidth, video.videoHeight);
+    capture.sourceWidth = video.videoWidth;
+    capture.sourceHeight = video.videoHeight;
+  };
+  if (video.videoWidth && video.videoHeight) loadCrop();
+  else video.addEventListener('loadedmetadata', loadCrop, { once: true });
+  const resizeListener = () => {
+    if (!video.videoWidth || !video.videoHeight || state.captureSession !== capture) return;
+    if (['starting-recording', 'recording', 'matching', 'finishing', 'completing'].includes(capture.phase)) {
+      void cancelLiveCapture('CK3 capture resolution changed.');
+      return;
+    }
+    const normalized = capture.crop && capture.sourceWidth && capture.sourceHeight
+      ? normalizedCaptureCrop(capture.crop, capture.sourceWidth, capture.sourceHeight)
+      : null;
+    capture.crop = (normalized && restoredCaptureCrop(normalized, video.videoWidth, video.videoHeight)) || defaultCaptureCrop(video.videoWidth, video.videoHeight);
+    capture.sourceWidth = video.videoWidth;
+    capture.sourceHeight = video.videoHeight;
+    if (capture.phase === 'ready') void publishDockState({ crop: normalizedCaptureCrop(capture.crop, video.videoWidth, video.videoHeight), sourceSize: { width: video.videoWidth, height: video.videoHeight } });
+  };
+  capture.previewResizeListener = resizeListener;
+  video.addEventListener('resize', resizeListener);
+}
+
 async function selectLiveCaptureSource(sourceId) {
   const capture = state.captureSession;
   if (!capture || capture.phase !== 'select-source' || !capture.sources.some((source) => source.id === sourceId)) return;
   capture.phase = 'starting';
   capture.error = '';
-  renderLiveCaptureModal();
+  if (!capture.dock) renderLiveCaptureModal();
   let sessionId = null;
   let stream = null;
   try {
-    const armed = await desktop.armCapture(sourceId, capture.shortcut);
+    const arming = desktop.armCapture(sourceId, capture.shortcut, capture.dock ? { dockDraftId: capture.dockDraftId, gameHwnd: capture.gameHwnd } : undefined);
+    const armed = await waitForDockCaptureStep(arming, capture, 'The CK3 capture session did not respond.', (late) => {
+      if (late?.sessionId) void desktop.releaseCapture(late.sessionId).catch(() => {});
+    });
     sessionId = armed.sessionId;
     if (state.captureSession !== capture || capture.phase !== 'starting') {
       await desktop.releaseCapture(sessionId).catch(() => {});
       return;
     }
+    throwIfDockCaptureCancelled(capture);
     capture.selectedSourceId = sourceId;
     capture.sessionId = sessionId;
     capture.shortcut = armed.shortcut;
-    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: LIVE_CAPTURE_FPS }, audio: false });
+    const display = navigator.mediaDevices.getDisplayMedia({ video: { frameRate: LIVE_CAPTURE_FPS }, audio: false });
+    stream = await waitForDockCaptureStep(display, capture, 'Chromium did not start the CK3 capture stream in time.', (lateStream) => {
+      lateStream?.getTracks().forEach((track) => track.stop());
+    });
     if (state.captureSession !== capture || capture.phase !== 'starting') {
       stream.getTracks().forEach((track) => track.stop());
       await desktop.releaseCapture(sessionId).catch(() => {});
       return;
     }
+    throwIfDockCaptureCancelled(capture);
     capture.stream = stream;
     stream.getVideoTracks()[0].addEventListener('ended', () => {
       if (state.captureSession === capture && ['starting', 'ready', 'starting-recording', 'recording', 'matching'].includes(capture.phase)) void cancelLiveCapture('CK3 window capture ended.');
     }, { once: true });
-    renderLiveCaptureModal();
-    await waitForLiveCapturePreview(capture);
+    if (capture.dock) initializeDockCaptureWorkspace(capture);
+    else renderLiveCaptureModal();
+    await waitForDockCaptureStep(waitForLiveCapturePreview(capture), capture, 'The CK3 capture preview timed out.');
     if (state.captureSession !== capture || capture.phase !== 'starting') {
       stream.getTracks().forEach((track) => track.stop());
       await desktop.releaseCapture(sessionId).catch(() => {});
       return;
     }
+    throwIfDockCaptureCancelled(capture);
     capture.phase = 'ready';
-    await reportLiveCaptureStatus(capture, { state: 'armed' });
-    renderLiveCaptureModal();
+    await waitForDockCaptureStep(reportLiveCaptureStatus(capture, { state: 'armed' }), capture, 'The CK3 capture status did not respond.');
+    if (!capture.dock) renderLiveCaptureModal();
   } catch (error) {
     stream?.getTracks().forEach((track) => track.stop());
+    const cancelled = capture.dock && (error?.name === 'AbortError' || dockCaptureCancelled(capture));
     const failure = readableError(error, 'CK3 capture could not start.');
-    if (sessionId) await desktop.releaseCapture(sessionId, state.captureSession === capture ? failure : '').catch(() => {});
+    if (sessionId) await desktop.releaseCapture(sessionId, state.captureSession === capture && !cancelled ? failure : '').catch(() => {});
     if (state.captureSession !== capture) return;
     capture.sessionId = null;
-    capture.phase = 'select-source';
-    capture.error = failure;
-    renderLiveCaptureModal();
+    capture.phase = cancelled ? 'cancelled' : capture.dock ? 'error' : 'select-source';
+    capture.error = cancelled ? '' : failure;
+    if (!capture.dock) renderLiveCaptureModal();
   }
 }
 
 function waitForLiveCapturePreview(capture) {
-  const video = document.querySelector('#capture-video');
+  const video = capture?.dock ? capture.video : document.querySelector('#capture-video');
   if (!video) return Promise.reject(new Error('CK3 capture preview could not start.'));
   if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) return Promise.resolve();
   return new Promise((resolve, reject) => {
@@ -257,9 +386,13 @@ function minimumLiveCaptureCrop(videoWidth) {
   return Math.max(32, Math.round(videoWidth / 40));
 }
 
+function liveCaptureVideo(capture = state.captureSession) {
+  return capture?.video || document.querySelector('#capture-video');
+}
+
 function commitLiveCaptureCrop(nextCrop) {
   const capture = state.captureSession;
-  const video = document.querySelector('#capture-video');
+  const video = liveCaptureVideo(capture);
   if (!capture || capture.phase !== 'ready' || !video?.videoWidth || !video.videoHeight) return;
   capture.crop = clampCaptureCrop(nextCrop, video.videoWidth, video.videoHeight);
   capture.applyCrop?.();
@@ -267,14 +400,32 @@ function commitLiveCaptureCrop(nextCrop) {
 }
 
 function resetLiveCaptureCrop() {
-  const video = document.querySelector('#capture-video');
+  const video = liveCaptureVideo();
   if (video?.videoWidth && video.videoHeight) commitLiveCaptureCrop(defaultCaptureCrop(video.videoWidth, video.videoHeight));
 }
 
 function centerLiveCaptureCrop() {
   const capture = state.captureSession;
-  const video = document.querySelector('#capture-video');
+  const video = liveCaptureVideo(capture);
   if (capture?.crop && video?.videoWidth && video.videoHeight) commitLiveCaptureCrop(centeredCaptureCrop(capture.crop, video.videoWidth, video.videoHeight));
+}
+
+function updateDockCaptureCrop(normalized) {
+  const capture = state.captureSession;
+  const video = liveCaptureVideo(capture);
+  if (!capture?.dock || capture.phase !== 'ready' || !video?.videoWidth || !video.videoHeight) throw new Error('The portrait frame is not ready to move.');
+  const crop = restoredCaptureCrop(normalized, video.videoWidth, video.videoHeight);
+  if (!crop) throw new Error('The portrait frame is invalid.');
+  commitLiveCaptureCrop(crop);
+  void publishDockState({ crop: normalizedCaptureCrop(capture.crop, video.videoWidth, video.videoHeight), sourceSize: { width: video.videoWidth, height: video.videoHeight } });
+}
+
+function resetDockCaptureCrop() {
+  const capture = state.captureSession;
+  if (!capture?.dock || capture.phase !== 'ready') throw new Error('The portrait frame is not ready to reset.');
+  resetLiveCaptureCrop();
+  const video = liveCaptureVideo(capture);
+  void publishDockState({ crop: normalizedCaptureCrop(capture.crop, video.videoWidth, video.videoHeight), sourceSize: { width: video.videoWidth, height: video.videoHeight } });
 }
 
 function setLiveCaptureDrawMode(enabled) {
@@ -450,7 +601,85 @@ function initializeLiveCapturePreview() {
   });
 }
 
+function paintDockCursorlessFrame(capture, frame) {
+  if (!capture?.cursorlessCanvas || frame?.pixels?.byteLength !== 450 * 450 * 4) return false;
+  const context = capture.cursorlessCanvas.getContext('2d');
+  const image = context.createImageData(450, 450);
+  image.data.set(new Uint8ClampedArray(frame.pixels));
+  context.putImageData(image, 0, 0);
+  capture.cursorlessFrameReady = true;
+  return true;
+}
+
+function handleDockCursorlessFrame(capture, sessionId, frame, generation) {
+  if (state.captureSession !== capture || capture.sessionId !== sessionId || capture.cursorlessGeneration !== generation) return;
+  if (frame?.error) {
+    capture.recordingError = new Error(String(frame.error).slice(0, 300));
+    if (['starting-recording', 'recording', 'matching'].includes(capture.phase)) void cancelLiveCapture(readableError(capture.recordingError, 'Cursor-free CK3 capture ended.'));
+    return;
+  }
+  paintDockCursorlessFrame(capture, frame);
+}
+
+async function stopDockCursorlessCapture(capture) {
+  if (!capture) return false;
+  capture.cursorlessGeneration = (capture.cursorlessGeneration || 0) + 1;
+  capture.recordingCursorless = false;
+  capture.cursorlessFrameReady = false;
+  capture.cursorlessCanvas = null;
+  const cleanup = capture.cursorlessFrameCleanup;
+  capture.cursorlessFrameCleanup = null;
+  try { cleanup?.(); } catch {}
+  const shouldStop = capture.cursorlessCaptureActive;
+  capture.cursorlessCaptureActive = false;
+  if (shouldStop && capture.sessionId && typeof desktop?.stopCursorlessCapture === 'function') await desktop.stopCursorlessCapture(capture.sessionId).catch(() => false);
+  return true;
+}
+
+async function startDockCursorlessCapture(capture) {
+  if (!capture?.dock || !capture.recordingCrop || typeof desktop?.startCursorlessCapture !== 'function' || typeof desktop?.onCursorlessCaptureFrame !== 'function') throw new Error('Cursor-free CK3 capture is not ready.');
+  await stopDockCursorlessCapture(capture);
+  const generation = capture.cursorlessGeneration;
+  const canvas = document.createElement('canvas');
+  canvas.width = 450;
+  canvas.height = 450;
+  capture.cursorlessCanvas = canvas;
+  capture.cursorlessCaptureActive = true;
+  capture.cursorlessFrameCleanup = desktop.onCursorlessCaptureFrame((sessionId, frame) => handleDockCursorlessFrame(capture, sessionId, frame, generation));
+  try {
+    await desktop.startCursorlessCapture(capture.sessionId, { ...capture.recordingCrop });
+    if (state.captureSession !== capture || capture.cursorlessGeneration !== generation || !capture.cursorlessCaptureActive) {
+      const error = new Error('Cursor-free CK3 capture was cancelled.');
+      error.name = 'AbortError';
+      throw error;
+    }
+    capture.recordingCursorless = true;
+  } catch (error) {
+    await stopDockCursorlessCapture(capture);
+    throw error;
+  }
+}
+
+async function drawDockCursorlessSnapshot(capture) {
+  const video = capture?.video;
+  if (!capture?.dock || !video?.videoWidth || !video?.videoHeight || !capture.crop) return false;
+  capture.recordingCrop = clampCaptureCrop(capture.crop, video.videoWidth, video.videoHeight);
+  await startDockCursorlessCapture(capture);
+  try {
+    /* Copy the native cursor-free frame into the PNG canvas, then stop its 30 fps
+       worker immediately; a snapshot must never fall back to the cursored video. */
+    return drawLiveCaptureFrame(capture);
+  } finally {
+    await stopDockCursorlessCapture(capture);
+  }
+}
+
 function drawLiveCaptureFrame(capture) {
+  if (capture?.recordingCursorless) {
+    if (!capture.cursorlessFrameReady || !capture.cursorlessCanvas || !capture.canvas) return false;
+    capture.canvas.getContext('2d').drawImage(capture.cursorlessCanvas, 0, 0, 450, 450);
+    return true;
+  }
   const video = capture?.video || document.querySelector('#capture-video');
   const selectedCrop = capture?.recordingCrop || capture?.crop;
   if (!capture || !video || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !selectedCrop) return false;
@@ -499,7 +728,9 @@ async function startLiveCaptureRecording(capture) {
   capture.recordingError = null;
   const video = capture.video || document.querySelector('#capture-video');
   if (video?.videoWidth && video.videoHeight && capture.crop) capture.recordingCrop = clampCaptureCrop(capture.crop, video.videoWidth, video.videoHeight);
+  if (capture.dock) await startDockCursorlessCapture(capture);
   if (!drawLiveCaptureFrame(capture)) {
+    if (capture.dock) await stopDockCursorlessCapture(capture);
     capture.loopProcessor.close();
     capture.loopProcessor = null;
     capture.encoder.close();
@@ -544,6 +775,7 @@ async function stopLiveCaptureRecording(capture) {
   if (capture?.durationTimer) clearTimeout(capture.durationTimer);
   if (capture?.matchingTimer) clearTimeout(capture.matchingTimer);
   if (capture) { capture.timer = null; capture.durationTimer = null; capture.matchingTimer = null; }
+  if (capture?.dock) await stopDockCursorlessCapture(capture);
   if (capture?.recordingError) {
     capture.loopProcessor?.close();
     capture.loopProcessor = null;
@@ -553,13 +785,18 @@ async function stopLiveCaptureRecording(capture) {
   }
   if (!capture?.loopProcessor || !capture.encodedFrames) return null;
   try { return await capture.loopProcessor.finalize(); }
-  finally { capture.loopProcessor = null; capture.encoder = null; }
+  finally {
+    capture.loopProcessor = null;
+    capture.encoder?.close();
+    capture.encoder = null;
+  }
 }
 
 function discardLiveCaptureRecording(capture) {
   if (capture?.timer) clearInterval(capture.timer);
   if (capture?.durationTimer) clearTimeout(capture.durationTimer);
   if (capture?.matchingTimer) clearTimeout(capture.matchingTimer);
+  if (capture?.dock) void stopDockCursorlessCapture(capture).catch(() => {});
   capture?.loopProcessor?.close();
   capture?.encoder?.close();
   if (capture) { capture.encoder = null; capture.loopProcessor = null; capture.timer = null; capture.durationTimer = null; capture.matchingTimer = null; capture.recordingCrop = null; }
@@ -722,7 +959,10 @@ async function completeLiveCaptureDecision(capture, decision, reason = '') {
     capture.phase = 'completing';
     updateLiveCaptureFinishingUi();
     let saved = false;
-    try { saved = await appendPortrait(character, selected, reason || 'Live CK3 portrait added.', true); }
+    try {
+      saved = await appendPortrait(character, selected, reason || 'Live CK3 portrait added.', true);
+      if (saved && capture.dock && dockWorkflow?.draftId === capture.dockDraftId) dockWorkflow.expectedModified = character.modified;
+    }
     finally {
       if (state.captureSession === capture) {
         await desktop.completeCapture(capture.sessionId, saved
@@ -747,13 +987,31 @@ function stopLiveCaptureStream(capture) {
   if (capture) { capture.timer = null; capture.durationTimer = null; capture.matchingTimer = null; }
   cleanupLiveCapturePreview(capture);
   capture?.stream?.getTracks().forEach((track) => track.stop());
+  capture?.workspace?.remove();
+  if (capture) capture.workspace = null;
 }
-async function releaseLiveCapture(failureMessage = '') {
-  const capture = state.captureSession;
-  if (!capture) return;
+async function releaseLiveCapture(failureMessage = '', capture = state.captureSession) {
+  if (!capture) return false;
   capture.phase = 'releasing';
   discardLiveCaptureRecording(capture);
   stopLiveCaptureStream(capture);
   if (capture.sessionId) await desktop?.releaseCapture(capture.sessionId, failureMessage).catch(() => {});
+  return true;
 }
-async function cancelLiveCapture(message = '') { await releaseLiveCapture(message); state.captureSession = null; state.modal = null; render('modal'); if (message) showToast(message, 'info'); }
+async function releaseDockCapture(expected = null) {
+  const capture = state.captureSession;
+  if (!capture?.dock || (typeof expected === 'string' ? capture.dockDraftId !== expected : expected && capture !== expected)) return false;
+  return cancelLiveCapture('', capture);
+}
+async function cancelLiveCapture(message = '', capture = state.captureSession) {
+  if (!capture || state.captureSession !== capture) return false;
+  const dock = Boolean(capture.dock);
+  /* Release the renderer's busy state before waiting for an operating-system IPC reply.
+       A delayed reply must not prevent a retry or hold the next dock command hostage. */
+  state.captureSession = null;
+  state.modal = null;
+  render('modal');
+  await releaseLiveCapture(message, capture);
+  if (message && !dock) showToast(message, 'info');
+  return true;
+}

@@ -1,17 +1,23 @@
 async function duplicateSelectedCharacter() {
+  const gallery = getGallery();
   const character = getActiveCharacter();
-  if (!character) return showToast('Select a character before duplicating it.', 'info');
+  if (!gallery || !character) return showToast('Select a character before duplicating it.', 'info');
   if (!desktop?.duplicateCharacter) return showToast('Character duplication is unavailable.', 'info');
   try {
     const duplicate = await desktop.duplicateCharacter(character, `${character.name} (Copy)`);
-    getGallery().characters.push(duplicate);
-    resetSelection(duplicate.id);
+    if (!state.galleries.includes(gallery)) {
+      await cleanupUnusedPortraits(duplicate.images || []);
+      throw new Error('The source collection no longer exists. The duplicated portrait files were removed.');
+    }
+    gallery.characters.push(duplicate);
+    const selectDuplicate = !state.allGalleries && state.activeGallery === gallery.name && state.activeId === character.id;
+    if (selectDuplicate) resetSelection(duplicate.id);
     state.modal = null;
     render();
-    if (await saveLibrary()) showToast('Character record duplicated.', 'success');
+    if (await saveLibrary()) showToast(`Character record duplicated in ${gallery.name}.`, 'success');
     else {
-      getGallery().characters = getGallery().characters.filter((item) => item.id !== duplicate.id);
-      resetSelection(character.id);
+      gallery.characters = gallery.characters.filter((item) => item.id !== duplicate.id);
+      if (selectDuplicate) resetSelection(character.id);
       state.imageUrls.delete(duplicate.id);
       render();
       await cleanupUnusedPortraits(duplicate.images);
@@ -62,9 +68,13 @@ async function transferCharacters(mode, destinationName, characterIds) {
 }
 
 function uniqueCollectionName(baseName) {
-  let name = baseName;
+  const base = baseName.slice(0, MAX_COLLECTION_NAME_LENGTH);
+  let name = base;
   let suffix = 2;
-  while (state.galleries.some((gallery) => gallery.name.toLowerCase() === name.toLowerCase())) name = `${baseName} (${suffix++})`;
+  while (state.galleries.some((gallery) => gallery.name.toLowerCase() === name.toLowerCase())) {
+    const suffixText = ` (${suffix++})`;
+    name = `${base.slice(0, MAX_COLLECTION_NAME_LENGTH - suffixText.length)}${suffixText}`;
+  }
   return name;
 }
 
@@ -96,7 +106,7 @@ async function duplicateActiveGallery() {
 
 async function copyDna() {
   const character = getActiveCharacter(); if (!character?.dna) return showToast('This character has no DNA yet.', 'info');
-  try { await navigator.clipboard.writeText(character.dna); showToast('DNA copied to clipboard.', 'success'); }
+  try { await navigator.clipboard.writeText(character.dna); playQuickLookWave(); showToast('DNA copied to clipboard.', 'success'); }
   catch { showToast('DNA could not be copied to the clipboard.', 'info'); }
 }
 
@@ -111,6 +121,7 @@ async function saveLibrary() {
   try {
     const saved = Boolean(await desktop.save(galleries));
     if (!saved) throw new Error('The archive save did not complete.');
+    syncGameDockLibrary();
     render();
     return true;
   } catch (error) {
@@ -150,9 +161,6 @@ async function importCollection() {
   if (!selection) return;
   const folder = typeof selection === 'string' ? selection : selection.folder;
   let suggestedName = typeof selection === 'string' ? '' : selection.suggestedName;
-  if (suggestedName) {
-    const base = suggestedName; let suffix = 2;
-    while (state.galleries.some((gallery) => gallery.name.toLowerCase() === suggestedName.toLowerCase())) suggestedName = `${base} (${suffix++})`;
-  }
+  if (suggestedName) suggestedName = uniqueCollectionName(suggestedName);
   showImportModal(folder, suggestedName);
 }
