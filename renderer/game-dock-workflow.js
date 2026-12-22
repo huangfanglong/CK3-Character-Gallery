@@ -110,8 +110,7 @@ async function createFromDock(command) {
     if (!capture?.dock || capture.dockDraftId !== draftId || capture.phase !== 'ready') throw new Error(capture?.error || 'The CK3 capture stream is not ready.');
     await publishDockOperationState(operation, {
       mode: 'framing', busy: false, message: 'Frame the portrait, then choose Snapshot or Live portrait.',
-      crop: capture.crop ? normalizedCaptureCrop(capture.crop, capture.video.videoWidth, capture.video.videoHeight) : null,
-      sourceSize: { width: capture.video.videoWidth, height: capture.video.videoHeight },
+      ...dockCaptureFraming(capture),
       shortcut: capture.shortcut,
       loopSearchSeconds: capture.loopSearchSeconds,
     });
@@ -227,8 +226,12 @@ async function processGameDockCommand(command) {
       return { ok: true };
     }
     if (command.type === 'retry') {
-      if (!dockWorkflow.lastCommand) throw new Error('There is no failed action to retry.');
-      return await processGameDockCommand(dockWorkflow.lastCommand);
+      const { lastCommand } = dockWorkflow;
+      if (!lastCommand) throw new Error('There is no failed action to retry.');
+      /* CK3 may have restarted since the failure. Its old window can never pass the
+         capture checks again, so retry against the one the dock is attached to now. */
+      const gameHwnd = command.payload.gameHwnd || lastCommand.payload.gameHwnd;
+      return await processGameDockCommand({ ...lastCommand, payload: { ...lastCommand.payload, gameHwnd } });
     }
     throw new Error('The requested dock action is not available.');
   } catch (error) {
@@ -338,9 +341,23 @@ function showGameDockHelp() {
   document.querySelector('.modal [data-action="close-modal"]')?.focus();
 }
 
+/* The dock stores its destination by name. Remember the name last sent for each
+   collection so a rename moves that destination instead of losing it. */
+const dockCollectionNames = new WeakMap();
+
 function syncGameDockLibrary() {
   if (!desktop?.syncGameDockLibrary) return;
-  const collections = state.preview ? localPreviewGalleries().map((gallery) => ({ name: gallery.name })) : state.galleries.map((gallery) => ({ name: gallery.name }));
+  const collections = (state.preview ? localPreviewGalleries() : state.galleries).map((gallery) => {
+    const previousName = dockCollectionNames.get(gallery);
+    dockCollectionNames.set(gallery, gallery.name);
+    if (!previousName || previousName === gallery.name) return { name: gallery.name };
+    if (dockWorkflow?.galleryName === previousName) dockWorkflow.galleryName = gallery.name;
+    /* Try again repeats the stored action. The dock's current destination would be wrong
+       there: once the chosen collection is deleted, it is simply another one. */
+    const failed = dockWorkflow?.lastCommand;
+    if (failed?.payload.collection === previousName) dockWorkflow.lastCommand = { ...failed, payload: { ...failed.payload, collection: gallery.name } };
+    return { name: gallery.name, previousName };
+  });
   void desktop.syncGameDockLibrary(collections).catch(() => {});
 }
 

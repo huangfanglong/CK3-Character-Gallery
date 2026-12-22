@@ -9,7 +9,7 @@ const context = {
   state: {
     galleries: [{ name: 'Court', characters: [] }, { name: 'Other', characters: [] }],
     activeGallery: 'Court', activeId: null, focusContext: 'character', selectedVariantIndex: null,
-    preview: false, modal: null, sort: 'recent', allGalleries: false,
+    preview: false, modal: null, sort: 'recent', allGalleries: false, libraryReady: true,
   },
   saveResult: true,
   renderCalls: 0,
@@ -132,5 +132,27 @@ vm.runInContext(fs.readFileSync(require.resolve('../renderer/character-records.j
   context.resolveDuplicate({ id: 'race-delete-copy', name: 'Race Source (Copy)', images: [], dna: '', tags: [], created: 3, modified: 3 });
   await deleting;
   assert.equal(raceTarget.characters.length, 0, 'A duplicate whose source was deleted is not filed into the current collection.');
-  console.log('Character record tests passed: shared creation, preview safety, rollback, guarded undo, and deferred duplication isolation.');
+
+  /* After a failed start, the list says nothing about the archive on disk. */
+  const messages = [];
+  const unloaded = vm.createContext({
+    state: { preview: false, libraryReady: false, galleries: [] },
+    desktop: { saves: 0, async save() { this.saves += 1; return true; } },
+    render() {}, syncGameDockLibrary() {}, showToast: (message) => messages.push(message), readableError: (error) => error.message,
+  });
+  vm.runInContext(fs.readFileSync(require.resolve('../renderer/persistence.js'), 'utf8'), unloaded);
+  for (const preview of [false, true]) {
+    messages.length = 0;
+    unloaded.state.preview = preview;
+    assert.equal(await unloaded.saveLibrary(), false, 'A refused save is never reported as saved.');
+    assert.equal(unloaded.desktop.saves, 0, 'A gallery that never loaded must not replace the archive on disk.');
+    assert.match(messages.at(-1), /^Nothing was saved/);
+  }
+  unloaded.state.libraryReady = true;
+  assert.equal(await unloaded.saveLibrary(), true, 'The sample gallery of a first start has nothing to save.');
+  assert.equal(unloaded.desktop.saves, 0);
+  unloaded.state.preview = false;
+  assert.equal(await unloaded.saveLibrary(), true);
+  assert.equal(unloaded.desktop.saves, 1);
+  console.log('Character record tests passed: shared creation, preview safety, rollback, guarded undo, deferred duplication isolation, and no save after a failed start.');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

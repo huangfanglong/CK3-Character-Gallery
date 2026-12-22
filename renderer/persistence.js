@@ -111,7 +111,13 @@ async function copyDna() {
 }
 
 async function saveLibrary() {
-  if (state.preview || !desktop) return true;
+  if (!desktop) return true;
+  /* Without its archive, the gallery is empty or a sample, while the file on disk is not. */
+  if (!state.libraryReady) {
+    showToast('Nothing was saved, because your archive is not open. Choose Try again in the gallery first.', 'info');
+    return false;
+  }
+  if (state.preview) return true;
   const galleries = state.galleries.map((gallery) => ({
     ...gallery,
     characters: gallery.characters.map((character) => Object.fromEntries(

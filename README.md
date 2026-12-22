@@ -49,7 +49,7 @@ Live Game Link adds **Import** and **Apply** to the dock. Your choice is request
 
 Persistent DNA is matched to genes by name. Unknown genes are skipped, & genes missing from an older record keep the selected character's current values. Base64 DNA is positional, so it should come from the same game version & mod setup.
 
-Live Game Link accesses the CK3 process only when you use its features. Quick add & portrait capture work without it. Game & mod updates can still cause unsupported layouts or DNA differences.
+While Live Game Link is on & CK3 is in front, it reads the CK3 process about once a second to see which character window is open. It writes to CK3 only when you use **Apply** or **Undo**. Quick add & portrait capture work without it. Game & mod updates can still cause unsupported layouts or DNA differences.
 
 Open **View -> Game dock guide** for a quick reference inside the app.
 
@@ -121,6 +121,8 @@ The Windows archive lives at:
     <character_id>\
       <portrait files>
 ```
+
+The app runs only once at a time. Starting it again shows the window that is already open.
 
 Writes to `galleries.json` use a temporary file followed by a rename. Older v2 collection exports can still be imported.
 

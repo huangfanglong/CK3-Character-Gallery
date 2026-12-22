@@ -14,6 +14,16 @@ function normalizedCursorlessCrop(crop) {
   return normalized;
 }
 
+/* The crop is measured in the game's picture as captured. The worker needs the size of that
+   picture to find the same pixels in the window, which can be larger. */
+function normalizedCursorlessSource(sourceSize, crop) {
+  if (sourceSize === undefined || sourceSize === null) return null;
+  const { width, height } = sourceSize;
+  if (![width, height].every((value) => Number.isInteger(value) && value > 0 && value <= 32_768)
+    || crop.x + crop.size > width || crop.y + crop.size > height) throw new Error('The cursor-free portrait crop is invalid.');
+  return { width, height };
+}
+
 class CursorlessCapture {
   constructor(options = {}) {
     this.workerPath = options.workerPath || path.join(__dirname, 'windows-cursorless-capture-worker.cjs');
@@ -24,15 +34,16 @@ class CursorlessCapture {
     this.stopTimeoutMs = options.stopTimeoutMs || 500;
   }
 
-  start({ sessionId, gameHwnd, crop, onFrame }) {
+  start({ sessionId, gameHwnd, crop, sourceSize, onFrame }) {
     if (typeof sessionId !== 'string' || !sessionId || this.sessions.has(sessionId)) throw new Error('The cursor-free capture session is invalid.');
     if (typeof gameHwnd !== 'string' || !/^\d{1,20}$/.test(gameHwnd)) throw new Error('The CK3 capture window is invalid.');
     if (typeof onFrame !== 'function') throw new Error('The cursor-free frame receiver is invalid.');
     const normalizedCrop = normalizedCursorlessCrop(crop);
+    const normalizedSource = normalizedCursorlessSource(sourceSize, normalizedCrop);
     let worker;
     try {
       worker = this.workerFactory(this.workerPath, {
-        workerData: { cursorlessCapture: { gameHwnd, crop: normalizedCrop, width: CURSORLESS_FRAME_WIDTH, height: CURSORLESS_FRAME_HEIGHT, fps: 30 } },
+        workerData: { cursorlessCapture: { gameHwnd, crop: normalizedCrop, sourceSize: normalizedSource, width: CURSORLESS_FRAME_WIDTH, height: CURSORLESS_FRAME_HEIGHT, fps: 30 } },
         resourceLimits: { maxOldGenerationSizeMb: 64, maxYoungGenerationSizeMb: 16, stackSizeMb: 2 },
       });
     } catch (error) { return Promise.reject(error); }

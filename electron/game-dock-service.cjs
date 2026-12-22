@@ -1,7 +1,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { WindowsGameMonitor } = require('./windows-game-monitor.cjs');
-const { GameDock, normalizeDockPreferences } = require('./game-dock.cjs');
+const { GameDock, gameClientArea, normalizeDockPreferences } = require('./game-dock.cjs');
 const { normalizeGameDockCommand, normalizeGameDockState } = require('./game-dock-commands.cjs');
 const { isValidCk3Dna } = require('../renderer/dna-validation.js');
 const { parsePersistentDna, decodeBase64Dna } = require('./live-dna-codec.cjs');
@@ -51,6 +51,7 @@ class GameDockService {
     this.liveQueue = Promise.resolve();
     this.serviceStarted = false;
     this.liveTargetTimer = null;
+    this.liveTargetResumed = true;
     this.liveTargetProbe = null;
     this.liveTargetProbeSequence = 0;
     this.liveTargetGameKey = '';
@@ -163,7 +164,8 @@ class GameDockService {
     if (!this.preferences.liveLink.enabled) {
       /* Retiring the revision intentionally suppresses the rejected request's normal
          error path. Preserve the safety warning when that request was an active write. */
-      const interruptedWrite = this.mutationKind === 'live'
+      const interrupted = this.mutationKind === 'live';
+      const interruptedWrite = interrupted
         && (Boolean(this.liveApply) || this.lastLiveCommand?.type === 'live-undo');
       this.retireLiveOperations();
       try { await this.liveBridge.setEnabled(false); }
@@ -171,7 +173,11 @@ class GameDockService {
         /* Preference changes also retire the dock's local pending command. Late IPC
            replies remain identity-checked and cannot unlock a newer operation. */
         this.dock?.retirePendingCommands?.();
-        this.clearLiveState();
+        /* Only a panel that Live Game Link opened closes with it. A draft, its error, or a
+           portrait in progress is the user's own work, even if its DNA was imported. */
+        const panel = this.dock?.state;
+        if (!panel || panel.mode === 'compact' || (panel.mode === 'error' && (panel.liveRetry || interrupted))) this.clearLiveState();
+        else this.clearLiveUndo();
         if (interruptedWrite) this.dock?.update({
           mode: 'error', busy: false, liveRetry: false,
           error: 'Live Game Link was disabled during a DNA write. Check the character in CK3 before saving; the final DNA state is unconfirmed.',
@@ -279,6 +285,7 @@ class GameDockService {
     const dock = this.dock;
     const game = dock.game;
     if (!dock.state.visible || !dock.state.connected || !game?.processId || game.executable !== 'ck3.exe' || !game.executablePath) {
+      this.liveTargetResumed = true;
       this.publishLiveTarget(null);
       this.syncClipboardDna(false);
       return false;
@@ -291,9 +298,13 @@ class GameDockService {
     const gameKey = `${identity.pid}:${identity.executablePath.toLowerCase()}`;
     const revision = this.liveRevision;
     const sequence = ++this.liveTargetProbeSequence;
+    /* Import and Apply stay disabled until a character is found, so switching back to CK3 is
+       the user's way to have a failed setup or pointer search tried again at once. */
+    const resumed = this.liveTargetResumed;
+    this.liveTargetResumed = false;
     const probe = (async () => {
       await this.ensureLiveBridge();
-      return this.liveBridge.detect(identity);
+      return this.liveBridge.detect(identity, resumed);
     })();
     this.liveTargetProbe = probe;
     this.liveTargetGameKey = gameKey;
@@ -341,8 +352,12 @@ class GameDockService {
 
   syncLibrary(galleries) {
     if (!this.dock) return;
-    const names = (Array.isArray(galleries) ? galleries : []).map((gallery) => gallery?.name).filter(Boolean);
-    const selected = this.dock.setLibrary(names, this.dock.state.collection || this.preferences.collection);
+    const collections = (Array.isArray(galleries) ? galleries : []).filter((gallery) => gallery?.name);
+    /* Without the previous name, a renamed destination looks deleted and later saves
+       would silently go to another collection. */
+    const destination = this.dock.state.collection || this.preferences.collection;
+    const renamed = destination && collections.find((gallery) => gallery.previousName === destination);
+    const selected = this.dock.setLibrary(collections.map((gallery) => gallery.name), renamed?.name || destination);
     if (selected && selected !== this.preferences.collection) this.dock.setPreferences({ collection: selected });
   }
 
@@ -398,6 +413,12 @@ class GameDockService {
     const dockDraftId = typeof context.dockDraftId === 'string' ? context.dockDraftId : '';
     if (!/^[a-zA-Z0-9-]{1,100}$/.test(dockDraftId) || this.dock?.state.draftId !== dockDraftId) throw new Error('This dock draft is no longer active.');
     return { dockDraftId, gameHwnd: this.validateGameHwnd(context.gameHwnd) };
+  }
+
+  /* Read when a dock capture starts and again whenever its video changes size. */
+  captureArea(gameHwnd) {
+    const game = this.dock?.game;
+    return game && String(game.hwnd) === String(gameHwnd) ? gameClientArea(game) : null;
   }
 
   updateFromRenderer(patch) {
@@ -584,9 +605,11 @@ class GameDockService {
       if (!this.lastLiveCommand) throw new Error('Start the live-game action again.');
       command = { ...this.lastLiveCommand, operationId: command.operationId };
     }
+    /* Kept before anything can fail. It marks the error panel as the link's own: Try again
+       repeats this action, and turning the link off closes the panel. */
+    this.lastLiveCommand = command;
     try {
       if (command.type === 'live-import') {
-        this.lastLiveCommand = command;
         this.scheduleLiveUndoExpiry(0);
         this.dock.update({ busy: true, message: 'Validating the open CK3 character…', error: '', liveUndoUntil: 0, liveTargetName: '', liveApplyId: '', liveRetry: false });
         const game = this.liveGame();
@@ -606,7 +629,6 @@ class GameDockService {
         const game = this.liveGame();
         const source = this.currentLiveApplyInput(true);
         if (!source) throw new Error('Copy persistent or Base64 DNA, or select a gallery character with persistent Ruler Designer DNA in Bloodline first.');
-        this.lastLiveCommand = command;
         this.scheduleLiveUndoExpiry(0);
         this.dock.update({ busy: true, message: source.kind === 'clipboard' && source.selection.name.startsWith('Base64') ? 'Preparing guarded Base64 DNA…' : 'Preparing version-matched DNA…', error: '', liveUndoUntil: 0, liveTargetName: '', liveApplyId: '', liveRetry: false });
         await this.ensureLiveBridge();
@@ -628,7 +650,6 @@ class GameDockService {
       }
       if (command.type === 'live-undo') {
         if (!this.dock.state.liveUndoUntil || this.dock.state.liveUndoUntil <= Date.now()) throw new Error('The guarded undo window has expired.');
-        this.lastLiveCommand = command;
         this.scheduleLiveUndoExpiry(0);
         this.dock.update({ busy: true, error: '' });
         await this.liveBridge.undo(this.liveGame());
@@ -658,6 +679,11 @@ class GameDockService {
       this.dock.update({ liveTargetName: '', liveUndoUntil: 0, liveApplyId: '' });
     }, Math.max(0, deadline - Date.now()));
     this.liveUndoTimer?.unref?.();
+  }
+
+  clearLiveUndo() {
+    this.scheduleLiveUndoExpiry(0);
+    this.dock?.update({ liveTargetName: '', liveUndoUntil: 0, liveApplyId: '' });
   }
 
   clearLiveState() {
@@ -692,7 +718,9 @@ class GameDockService {
   resetDraft(reason = 'cancelled') {
     this.cancelRendererDraft(this.dock.state.draftId || '', reason);
     this.clearDraft();
-    this.clearLiveState();
+    /* DNA applied before this draft was opened can still be restored, so its Undo stays
+       available until its own deadline. */
+    this.dock.update({ busy: false, liveRetry: false });
     void this.liveBridge.cancel().catch(() => {});
   }
 
@@ -756,6 +784,8 @@ class GameDockService {
   }
 
   notifyGameLoss() {
+    /* A quick look at another window can fall between two polls. */
+    this.liveTargetResumed = true;
     this.publishLiveTarget(null);
     this.syncClipboardDna(false);
     /* View in gallery intentionally focuses the app after a completed save. There is

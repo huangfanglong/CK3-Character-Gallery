@@ -32,6 +32,47 @@ async function main() {
     await assert.rejects(saveArchive(root, invalidShape), /valid collections/);
     await assert.rejects(saveArchive(root, [{ name: 'Broken character', characters: [{}] }]), /valid collections/);
 
+    const archiveFile = path.join(root, 'galleries.json');
+    const intact = { id: 'intact', name: 'Kept', dna: 'dna', images: [] };
+    const damagedText = JSON.stringify([
+      { name: 'Court', theme: 'kept too', characters: [intact, { id: 'nameless' }, null, { id: '', name: 'No id' }, { id: 'number', name: 'DNA is no text', dna: 5 }, { id: 'draft', name: 'No DNA', dna: null }] },
+      { name: 'No records' },
+      { name: 'Empty', characters: [] },
+    ]);
+    const usable = [{ name: 'Court', theme: 'kept too', characters: [intact, { id: 'draft', name: 'No DNA', dna: null }] }, { name: 'Empty', characters: [] }];
+    await fs.writeFile(archiveFile, damagedText);
+    const salvaged = await ensureArchive(root, { now: () => 123459 });
+    assert.deepEqual(salvaged.galleries, usable, 'Damaged entries must not hide the intact ones.');
+    assert.match(salvaged.warning, /^5 damaged entries could not be loaded\..*galleries\.json\.corrupt-123459\.$/);
+    assert.equal(salvaged.recoveryFile, `${archiveFile}.corrupt-123459`);
+    assert.equal(await fs.readFile(salvaged.recoveryFile, 'utf8'), damagedText, 'The recovery copy is the untouched original.');
+    assert.deepEqual(JSON.parse(await fs.readFile(archiveFile, 'utf8')), usable);
+    const reopened = await ensureArchive(root, { now: () => 123460 });
+    assert.deepEqual([reopened.galleries, reopened.warning, reopened.recoveryFile], [usable, null, null], 'The cleaned archive opens without another warning.');
+
+    await fs.writeFile(archiveFile, damagedText);
+    await fs.mkdir(`${archiveFile}.corrupt-123461`);
+    await assert.rejects(ensureArchive(root, { now: () => 123461 }));
+    assert.equal(await fs.readFile(archiveFile, 'utf8'), damagedText, 'Damaged entries are never dropped without a recovery copy.');
+
+    await fs.writeFile(archiveFile, JSON.stringify([{ name: 'L'.repeat(121), characters: [intact, { id: 'nameless' }] }]));
+    const both = await ensureArchive(root, { now: () => 123462 });
+    assert.match(both.warning, /^1 damaged entry could not be loaded\. .* Collection names longer than 120 characters were shortened on load\.$/);
+    assert.equal(both.galleries[0].name.length, 120);
+
+    /* Copying an entry by hand leaves two records with one ID, and deleting one removed both. */
+    const twins = [
+      { name: 'Court', characters: [{ id: 'twin', name: 'First' }, { id: 'twin', name: 'Second' }] },
+      { name: 'Other', characters: [{ id: 'twin', name: 'Third' }, { id: 'single', name: 'Fourth' }] },
+    ];
+    await fs.writeFile(archiveFile, JSON.stringify(twins));
+    const separated = await ensureArchive(root);
+    const records = separated.galleries.flatMap((gallery) => gallery.characters);
+    assert.deepEqual(records.map((character) => character.name), ['First', 'Second', 'Third', 'Fourth']);
+    assert.equal(new Set(records.map((character) => character.id)).size, 4, 'Every record has its own ID.');
+    assert.deepEqual([records[0].id, records[3].id], ['twin', 'single'], 'The first record keeps the shared ID, and other IDs stay.');
+    assert.deepEqual([separated.warning, separated.recoveryFile], [null, null]);
+
     await saveArchive(root, [{ name: 'Saved', characters: [] }]);
     assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, 'galleries.json'), 'utf8')), [{ name: 'Saved', characters: [] }]);
 
@@ -54,7 +95,7 @@ async function main() {
     assert.ok(unique.galleries.every((gallery) => gallery.name.length <= 120));
     assert.equal(unique.galleries[0].characters[0].id, 'a');
     assert.equal(unique.galleries[1].characters[0].id, 'b');
-    console.log('Archive store test passed: fresh setup, corrupt-file recovery, invalid-root recovery, warnings, unique name capping, and atomic saves.');
+    console.log('Archive store test passed: fresh setup, corrupt-file recovery, invalid-root recovery, damaged-entry recovery, warnings, unique IDs, unique name capping, and atomic saves.');
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

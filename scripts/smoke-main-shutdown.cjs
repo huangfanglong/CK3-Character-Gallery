@@ -9,7 +9,8 @@ const debuggingPort = 10000 + Math.floor(Math.random() * 50000);
 const smokeDataDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'ck3-shutdown-smoke-'));
 const electronEnvironment = { ...process.env, CK3_GALLERY_TEST_DATA_DIRECTORY: smokeDataDirectory, CK3_GALLERY_TEST_DOCK_WINDOW: '1' };
 delete electronEnvironment.ELECTRON_RUN_AS_NODE;
-const child = spawn(electron, ['.', `--remote-debugging-port=${debuggingPort}`], {
+/* A profile of its own, so a gallery that is already open does not answer instead. */
+const child = spawn(electron, ['.', `--remote-debugging-port=${debuggingPort}`, `--user-data-dir=${path.join(smokeDataDirectory, 'profile')}`], {
   cwd: projectRoot,
   env: electronEnvironment,
   stdio: ['ignore', 'ignore', 'pipe'],
@@ -33,9 +34,10 @@ function terminateChild() {
   else child.kill();
 }
 
-function cleanup() {
+/* Windows can hold the profile for a moment after the app has ended. rmSync would not wait. */
+async function cleanup() {
   terminateChild();
-  try { fs.rmSync(smokeDataDirectory, { recursive: true, force: true }); } catch {}
+  try { await fs.promises.rm(smokeDataDirectory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
 }
 
 async function getPage() {
@@ -157,7 +159,7 @@ async function main() {
     console.log('Main shutdown smoke test passed: queued archive saves drain, a rejected trailing save cannot hang exit, and a dock closes cleanly.');
   } finally {
     socket?.close();
-    cleanup();
+    await cleanup();
   }
 }
 

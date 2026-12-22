@@ -150,8 +150,9 @@ function visibleCharacters() {
 }
 
 function imageUrlFor(character, variantIndex = 0) {
+  const link = character._imageUrl || character.imageUrl;
   return state.imageUrls.get(character.id)?.[variantIndex]
-    || (variantIndex === 0 ? character._imageUrl || character.imageUrl : null);
+    || (variantIndex === 0 && typeof link === 'string' ? link : null);
 }
 
 function coverVariantIndex(character) {
@@ -332,6 +333,7 @@ function render(scope = 'all') {
   syncPortraitLoadMore(characters.length);
   syncPortraitPlayback(app, Boolean(state.modal), true);
   syncGalleryBatchSelection();
+  resumeReorder();
   syncCollectionIndicator();
   const libraryTransition = pendingLibraryTransition;
   pendingLibraryTransition = null;
@@ -977,20 +979,36 @@ const REORDERABLE_LISTS = [
   {
     containerSelector: '.card-grid',
     itemSelector: '.character-card',
+    /* Every visible record has a slot, but only the loaded batches are real cards. */
+    slotSelector: '.character-card, .card-placeholder',
+    /* A full last row has no free place left, so the space below it means the end as well. */
+    belowSelector: '.main-content',
     key: (item) => item.dataset.characterId,
+    keys: () => visibleCharacters().map((character) => character.id),
+    shownKeys: (keys) => [...keys],
     canStart: (event) => !event.target.closest('button'),
     insertAfter: (event, dragged, target) => {
       const targetRect = target.getBoundingClientRect();
       const draggedRect = dragged.getBoundingClientRect();
       const sameRow = Math.abs(draggedRect.top - targetRect.top) < targetRect.height / 2;
-      return sameRow ? event.clientX > targetRect.left + targetRect.width / 2 : event.clientY > targetRect.top + targetRect.height / 2;
+      /* In the gap beside a card, only its left or right side can be meant. */
+      const beside = event.clientX < targetRect.left || event.clientX > targetRect.right;
+      return sameRow || beside ? event.clientX > targetRect.left + targetRect.width / 2 : event.clientY > targetRect.top + targetRect.height / 2;
     },
-    commit: (order) => saveCustomCardOrder(order),
+    commit: (order, id) => {
+      /* Only the loaded batches are drawn as cards. The dropped one stays a card wherever it lands. */
+      state.visibleLimit = Math.max(state.visibleLimit, order.indexOf(id) + 1);
+      return saveCustomCardOrder(order);
+    },
   },
   {
     containerSelector: '.collection-nav',
     itemSelector: '.collection-item',
+    slotSelector: '.collection-item',
     key: (item) => item.dataset.gallery,
+    keys: () => state.galleries.map((gallery) => gallery.name),
+    /* The sidebar search leaves the other collections out of the list entirely. */
+    shownKeys: (keys, slots) => keys.filter((name) => slots.some((slot) => slot.dataset.gallery === name)),
     canStart: () => true,
     onStart: () => { state.contextMenu = null; },
     insertAfter: (event, _dragged, target) => {
@@ -1003,6 +1021,85 @@ const REORDERABLE_LISTS = [
 
 let reorderSession = null;
 
+/* Read only the new position from the page: it can hold placeholders, or just the
+   collections that match a search. Moving that one key within the complete list keeps
+   everything else in order. Returns null when the item was dropped where it started. */
+function droppedOrder({ config, container, item }) {
+  const order = config.keys();
+  const slots = [...container.querySelectorAll(config.slotSelector)];
+  const shown = config.shownKeys(order, slots);
+  const moved = config.key(item);
+  const from = shown.indexOf(moved);
+  const to = slots.indexOf(item);
+  if (from < 0 || from === to) return null;
+  shown.splice(from, 1);
+  order.splice(order.indexOf(moved), 1);
+  const next = shown[to];
+  order.splice(next === undefined ? order.indexOf(shown.at(-1)) + 1 : order.indexOf(next), 0, moved);
+  return order;
+}
+
+/* The pointer can rest in the gap between two cards, and placeholders are invisible and
+   inert, so the event's own target is not always a slot. The nearest one counts then.
+   Null means past the last slot: the end of the list. */
+function reorderTarget(event, { config, container }) {
+  const direct = event.target.closest(config.itemSelector);
+  if (direct) return direct;
+  const { clientX, clientY } = event;
+  const slots = [...container.querySelectorAll(config.slotSelector)];
+  const last = slots.at(-1).getBoundingClientRect();
+  if (clientY > last.bottom || (clientY >= last.top && clientX > last.right)) return null;
+  let nearest = null;
+  let shortest = Infinity;
+  for (const slot of slots) {
+    const rect = slot.getBoundingClientRect();
+    const distance = Math.hypot(
+      Math.max(rect.left - clientX, 0, clientX - rect.right),
+      Math.max(rect.top - clientY, 0, clientY - rect.bottom),
+    );
+    if (distance < shortest) { nearest = slot; shortest = distance; }
+  }
+  return nearest;
+}
+
+function overReorderList(event) {
+  if (!reorderSession || !(event.target instanceof Element)) return false;
+  const { config, container } = reorderSession;
+  if (event.target.closest(config.containerSelector) === container) return true;
+  return Boolean(config.belowSelector && event.target.closest(config.belowSelector)?.contains(container))
+    && event.clientY > container.getBoundingClientRect().bottom;
+}
+
+/* A redraw in the middle of a drag, such as portraits that finish loading, returns every
+   card to its saved place. Showing the move again keeps the drop what the user sees. */
+function resumeReorder() {
+  if (!reorderSession || reorderSession.committed) return;
+  const { config, container, item, slot } = reorderSession;
+  if (item.parentElement !== container) return;
+  container.classList.add('is-reordering');
+  item.classList.add('dragging');
+  if (slot === null) return;
+  const others = [...container.querySelectorAll(config.slotSelector)].filter((other) => other !== item);
+  container.insertBefore(item, others[slot] || null);
+}
+
+function endReorder() {
+  if (!reorderSession) return;
+  const { config, container, item, committed } = reorderSession;
+  const previousRects = committed ? null : captureReorderMotion(container, config.itemSelector);
+  container.classList.remove('is-reordering');
+  item.classList.remove('dragging', 'settling');
+  reorderSession = null;
+  if (!committed) {
+    const key = config.key(item);
+    render();
+    const nextContainer = app.querySelector(config.containerSelector);
+    const nextItem = [...(nextContainer?.querySelectorAll(config.itemSelector) || [])].find((candidate) => config.key(candidate) === key);
+    animateReorderSiblings(nextContainer, nextItem, previousRects);
+    animateReorderSettle(nextItem, previousRects?.get(item));
+  }
+}
+
 function installReorderDelegation() {
   app.addEventListener('dragstart', (event) => {
     if (!(event.target instanceof Element)) return;
@@ -1010,10 +1107,12 @@ function installReorderDelegation() {
       const item = event.target.closest(`${config.itemSelector}[draggable="true"]`);
       const container = item?.closest(config.containerSelector);
       if (!item || !container) continue;
-      const items = [...container.querySelectorAll(`${config.itemSelector}[draggable="true"]`)];
-      if (items.length < 2) return;
+      if (container.querySelectorAll(`${config.itemSelector}[draggable="true"]`).length < 2) return;
       if (!config.canStart(event)) { event.preventDefault(); return; }
-      reorderSession = { config, container, item, initialOrder: items.map(config.key), committed: false };
+      reorderSession = { config, container, item, slot: null, committed: false };
+      /* On the item itself: a redraw can take it off the page, and its dragend then never
+         reaches the app. The unfinished move would take over the next drag, even of a file. */
+      item.addEventListener('dragend', endReorder, { once: true });
       config.onStart?.(item);
       event.dataTransfer.effectAllowed = 'move';
       event.dataTransfer.setData('text/plain', config.key(item));
@@ -1023,53 +1122,39 @@ function installReorderDelegation() {
     }
   });
 
+  /* The other cards slide under a resting pointer. Until the next dragover the browser asks
+     only here whether a drop is welcome, and cancels one released in that moment otherwise. */
+  app.addEventListener('dragenter', (event) => {
+    if (overReorderList(event)) event.preventDefault();
+  });
+
   app.addEventListener('dragover', (event) => {
-    if (!reorderSession || !(event.target instanceof Element)) return;
+    if (!overReorderList(event)) return;
     const { config, container, item } = reorderSession;
-    if (event.target.closest(config.containerSelector) !== container) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = 'move';
-    const target = event.target.closest(config.itemSelector);
-    if (!target || target === item) return;
+    const target = reorderTarget(event, reorderSession);
+    if (target === item) return;
+    const next = target && config.insertAfter(event, item, target) ? target.nextElementSibling : target;
+    if (next === item || next === item.nextElementSibling) return;
     const previousRects = captureReorderMotion(container, config.itemSelector);
-    container.insertBefore(item, config.insertAfter(event, item, target) ? target.nextElementSibling : target);
+    container.insertBefore(item, next);
+    reorderSession.slot = [...container.querySelectorAll(config.slotSelector)].indexOf(item);
     animateReorderSiblings(container, item, previousRects);
   });
 
   app.addEventListener('drop', (event) => {
-    if (!reorderSession || !(event.target instanceof Element)) return;
-    const { config, container, item } = reorderSession;
-    if (event.target.closest(config.containerSelector) !== container) return;
+    if (!overReorderList(event)) return;
+    const { config, item } = reorderSession;
     event.preventDefault();
-    if (!event.target.closest(config.itemSelector)) {
-      const previousRects = captureReorderMotion(container, config.itemSelector);
-      container.appendChild(item);
-      animateReorderSiblings(container, item, previousRects);
-    }
-    const order = [...container.querySelectorAll(config.itemSelector)].map(config.key);
-    if (order.some((value, index) => value !== reorderSession.initialOrder[index])) {
+    /* Dragover already moved the item to where the user sees it. Save exactly that. */
+    const order = droppedOrder(reorderSession);
+    if (order) {
       reorderSession.committed = true;
       item.classList.remove('dragging');
       item.classList.add('settling');
       animateReorderSettle(item);
-      config.commit(order);
-    }
-  });
-
-  app.addEventListener('dragend', () => {
-    if (!reorderSession) return;
-    const { config, container, item, committed } = reorderSession;
-    const previousRects = committed ? null : captureReorderMotion(container, config.itemSelector);
-    container.classList.remove('is-reordering');
-    item.classList.remove('dragging', 'settling');
-    reorderSession = null;
-    if (!committed) {
-      const key = config.key(item);
-      render();
-      const nextContainer = app.querySelector(config.containerSelector);
-      const nextItem = [...(nextContainer?.querySelectorAll(config.itemSelector) || [])].find((candidate) => config.key(candidate) === key);
-      animateReorderSiblings(nextContainer, nextItem, previousRects);
-      animateReorderSettle(nextItem, previousRects?.get(item));
+      config.commit(order, config.key(item));
     }
   });
 }
@@ -1339,6 +1424,7 @@ function action(name) {
   if (name === 'close-filters') { state.filterPanelOpen = false; return render(); }
   if (name === 'clear-filters') return clearFilters();
   if (name === 'clear-search') { state.query = ''; clearFilters(false); state.filterPanelOpen = false; render(); }
+  if (name === 'open-library') return openLibrary();
   if (name === 'start-blank') { leavePreviewLibrary(); clearFilters(false); state.filterPanelOpen = false; cancelBatchSelection(false); render(); }
 }
 
@@ -1598,38 +1684,63 @@ async function boot() {
   desktop?.onPasteImage(() => { void pasteClipboardPortrait(); });
   desktop?.onCaptureToggle((sessionId) => toggleLiveCapture(sessionId));
   installGameDockBridge();
-  let loaded = null;
-  let loadError = null;
-  try { loaded = desktop ? await desktop.load() : null; } catch (error) { loadError = error; }
-  if (loaded?.galleries) {
-    state.galleries = loaded.galleries.map((gallery) => ({ ...gallery, characters: gallery.characters.map(normalizedCharacter) }));
-    state.previewArchive = null;
-    state.dataDirectory = loaded.dataDirectory;
-    state.activeGallery = state.galleries[0]?.name || 'Default';
-    state.sort = gallerySortMode();
-    if (!state.galleries.some((gallery) => gallery.characters.length)) {
+  await openLibrary();
+}
+
+let openingLibrary = false;
+
+/* Runs at startup and behind Try again. Only a gallery that has read and drawn its archive
+   becomes ready, and only a ready one may save: any other would replace the user's archive
+   with what little it shows. */
+async function openLibrary() {
+  if (openingLibrary || state.libraryReady) return;
+  openingLibrary = true;
+  try {
+    const loaded = desktop ? await desktop.load() : null;
+    if (loaded) {
+      state.galleries = loaded.galleries.map((gallery) => ({ ...gallery, characters: gallery.characters.map(normalizedCharacter) }));
+      state.preview = false;
+      state.previewArchive = null;
+      state.dataDirectory = loaded.dataDirectory;
+      state.activeGallery = state.galleries[0]?.name || 'Default';
+      state.sort = gallerySortMode();
+      if (!state.galleries.some((gallery) => gallery.characters.length)) {
+        state.preview = true;
+        state.previewArchive = state.galleries;
+        state.galleries = [{ name: window.demoLibrary.name, characters: window.demoLibrary.characters.map((character) => ({ ...character, images: [] })) }];
+        state.activeGallery = window.demoLibrary.name;
+        state.sort = 'recent';
+      }
+    } else {
       state.preview = true;
-      state.previewArchive = state.galleries;
+      state.previewArchive = [{ name: 'Default', characters: [] }];
       state.galleries = [{ name: window.demoLibrary.name, characters: window.demoLibrary.characters.map((character) => ({ ...character, images: [] })) }];
       state.activeGallery = window.demoLibrary.name;
-      state.sort = 'recent';
     }
-  } else {
+    state.libraryError = '';
+    state.startupWarning = loaded?.warning || '';
+    syncGameDockLibrary();
+    if (desktop?.getGameDockPreferences) {
+      try { state.gameDockPreferences = await desktop.getGameDockPreferences(); } catch { /* Keep the safe, disabled default. */ }
+    }
+    render();
+  } catch (error) {
+    console.error('The archive could not be opened:', error);
+    state.libraryError = readableError(error, 'The archive could not be read.');
+    state.startupWarning = '';
     state.preview = true;
     state.previewArchive = [{ name: 'Default', characters: [] }];
-    state.galleries = [{ name: window.demoLibrary.name, characters: window.demoLibrary.characters.map((character) => ({ ...character, images: [] })) }];
-    state.activeGallery = window.demoLibrary.name;
+    state.galleries = [{ name: 'Default', characters: [] }];
+    state.activeGallery = 'Default';
+    render();
+    showToast('Your archive could not be opened.', 'info');
+    return;
+  } finally {
+    openingLibrary = false;
   }
-  const startupWarning = loaded?.warning || (loadError ? readableError(loadError, 'The archive could not be loaded. Start with a new archive or restore the data file.') : null);
-  state.startupWarning = startupWarning || '';
-  syncGameDockLibrary();
-  if (desktop?.getGameDockPreferences) {
-    try { state.gameDockPreferences = await desktop.getGameDockPreferences(); } catch { /* Keep the safe, disabled default. */ }
-  }
-  render();
   state.libraryReady = true;
   receiveGameDockPreferences(state.gameDockPreferences);
-  if (startupWarning) requestAnimationFrame(() => showToast(startupWarning, 'info'));
+  if (state.startupWarning) requestAnimationFrame(() => showToast(state.startupWarning, 'info'));
 }
 
 void boot().catch((error) => {

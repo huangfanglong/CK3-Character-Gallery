@@ -330,6 +330,65 @@ async function main() {
   assert.deepEqual({ ...context.state.captureSession.crop }, { x: 350, y: 0, size: 900 });
   assert.equal(context.dockPatches.at(-1).sourceSize.width, 1600);
 
+  /* CK3 in a window: the video contains the title bar and borders, while the dock is drawn
+     only over the game picture inside them. */
+  const windowedArea = { x: 1, y: 31, width: 1600, height: 900, frameWidth: 1602, frameHeight: 932 };
+  const plainCreateElement = context.document.createElement;
+  const videoListeners = new Map();
+  context.document.body = { append() {} };
+  context.document.createElement = (tag) => ({
+    style: {}, setAttribute() {}, append() {},
+    addEventListener(name, listener) { if (tag === 'video') videoListeners.set(name, listener); },
+  });
+  const windowed = Object.assign(captureSession(), { dock: true, dockDraftId: 'dock-draft', phase: 'starting', sessionId: 'windowed-session', gameArea: windowedArea });
+  context.state.captureSession = windowed;
+  context.initializeDockCaptureWorkspace(windowed);
+  Object.assign(windowed.video, { videoWidth: 1602, videoHeight: 932 });
+  videoListeners.get('loadedmetadata')();
+  assert.deepEqual({ ...windowed.crop }, { x: 351, y: 31, size: 900 }, 'The first frame covers the game picture and leaves out the title bar.');
+  windowed.phase = 'ready';
+  context.updateDockCaptureCropForTest({ centerX: .25, centerY: .5, size: .25 });
+  assert.deepEqual({ ...windowed.crop }, { x: 289, y: 369, size: 225 }, 'The saved square is the one drawn over the game.');
+  assert.deepEqual({ ...context.dockPatches.at(-1).sourceSize }, { width: 1600, height: 900 });
+  assert.ok(Math.abs(context.dockPatches.at(-1).crop.centerX - .25) < .001 && Math.abs(context.dockPatches.at(-1).crop.centerY - .5) < .001, 'The dock gets the square back where the user put it.');
+  context.resetDockCaptureCropForTest();
+  assert.deepEqual({ ...windowed.crop }, { x: 351, y: 31, size: 900 }, 'Reset returns to the game picture, not to the whole window.');
+
+  /* A title bar keeps its height, so a resized window has different shares. */
+  const areaRequests = [];
+  context.desktop.captureGameArea = async (sessionId) => { areaRequests.push(sessionId); return { x: 1, y: 31, width: 1600, height: 1200, frameWidth: 1602, frameHeight: 1232 }; };
+  Object.assign(windowed.video, { videoWidth: 1602, videoHeight: 1232 });
+  videoListeners.get('resize')();
+  await new Promise((resolve) => setImmediate(resolve));
+  const resizedArea = { x: 1, y: 31, width: 1600, height: 1200 };
+  assert.deepEqual(areaRequests, ['windowed-session']);
+  assert.deepEqual({ ...windowed.cropArea }, resizedArea);
+  assert.deepEqual({ ...windowed.crop }, { x: 201, y: 31, size: 1200 }, 'The same part of the game stays framed after a resize.');
+  assert.deepEqual({ ...context.dockPatches.at(-1).sourceSize }, { width: 1600, height: 1200 });
+  const patchesAfterResize = context.dockPatches.length;
+  await context.refreshDockGameArea(windowed);
+  assert.equal(context.dockPatches.length, patchesAfterResize, 'An unchanged game area is not published again.');
+  context.desktop.captureGameArea = async () => { throw new Error('Synthetic game area failure'); };
+  await context.refreshDockGameArea(windowed);
+  assert.deepEqual({ ...windowed.cropArea }, resizedArea, 'A failed lookup keeps the last known area.');
+  context.desktop.captureGameArea = async () => windowedArea;
+  windowed.phase = 'recording';
+  await context.refreshDockGameArea(windowed);
+  assert.deepEqual({ ...windowed.cropArea }, resizedArea, 'A running recording never changes its frame.');
+
+  /* The same window, recorded without its title bar. */
+  const pictureOnly = Object.assign(captureSession(), { dock: true, dockDraftId: 'dock-draft', phase: 'starting', sessionId: 'picture-only-session', gameArea: windowedArea });
+  context.state.captureSession = pictureOnly;
+  context.initializeDockCaptureWorkspace(pictureOnly);
+  Object.assign(pictureOnly.video, { videoWidth: 1600, videoHeight: 900 });
+  videoListeners.get('loadedmetadata')();
+  assert.deepEqual({ ...pictureOnly.crop }, { x: 350, y: 0, size: 900 }, 'No title bar is cut off when the video has none.');
+  pictureOnly.phase = 'ready';
+  context.updateDockCaptureCropForTest({ centerX: .25, centerY: .5, size: .25 });
+  assert.deepEqual({ ...pictureOnly.crop }, { x: 288, y: 338, size: 225 });
+  assert.deepEqual({ ...context.dockPatches.at(-1).sourceSize }, { width: 1600, height: 900 });
+  context.document.createElement = plainCreateElement;
+
   const dockSelection = captureSession();
   dockSelection.dock = true;
   dockSelection.dockDraftId = 'dock-draft';
@@ -339,7 +398,10 @@ async function main() {
   context.desktop.armCapture = async (...args) => { armArguments = args; return { sessionId: 'dock-session', shortcut: args[1] }; };
   const dockTrack = { addEventListener() {}, stop() {} };
   context.navigator.mediaDevices.getDisplayMedia = async () => ({ getTracks: () => [dockTrack], getVideoTracks: () => [dockTrack] });
+  context.desktop.captureGameArea = async (sessionId) => { areaRequests.push(sessionId); return windowedArea; };
+  let areaBeforeWorkspace = null;
   context.initializeDockCaptureWorkspace = (capture) => {
+    areaBeforeWorkspace = capture.gameArea;
     capture.video = { readyState: 2, videoWidth: 1600, videoHeight: 900 };
     capture.crop = { x: 350, y: 0, size: 900 };
   };
@@ -348,6 +410,9 @@ async function main() {
   assert.equal(armArguments[2].gameHwnd, '42');
   assert.equal(dockSelection.phase, 'ready');
   assert.equal(statuses.at(-1).status.state, 'armed');
+  assert.equal(areaRequests.at(-1), 'dock-session');
+  assert.equal(areaBeforeWorkspace, windowedArea, 'The game area is known before the first frame is placed.');
+  delete context.desktop.captureGameArea;
 
   const originalCreateElement = context.document.createElement;
   const paintedFrames = [];
@@ -385,6 +450,7 @@ async function main() {
   await context.startDockCursorlessCaptureForTest(nativeCapture);
   assert.equal(cursorlessStartArguments[0], 'cursorless-session');
   assert.deepEqual({ ...cursorlessStartArguments[1] }, nativeCapture.crop);
+  assert.deepEqual({ ...cursorlessStartArguments[2] }, { width: 1600, height: 900 }, 'The native source learns the size of the picture the crop belongs to.');
   assert.equal(nativeCapture.recordingCursorless, true);
   assert.equal(paintedFrames.length, 1);
   assert.deepEqual([...paintedFrames[0].image.data.subarray(0, 4)], [30, 20, 10, 255]);
@@ -397,6 +463,17 @@ async function main() {
   assert.equal(paintedFrames.length, 1, 'A late native frame cannot repaint a stopped capture.');
   await context.stopDockCursorlessCaptureForTest(nativeCapture);
   assert.deepEqual(cursorlessStops, ['cursorless-session'], 'Native shutdown is idempotent.');
+
+  /* The worker never sees the video, so its crop must not depend on what the video shows. */
+  const titledCapture = Object.assign(captureSession(), {
+    dock: true, phase: 'starting-recording', sessionId: 'titled-session', recordingCrop: { x: 401, y: 231, size: 300 },
+    cropArea: { x: 1, y: 31, width: 1600, height: 900 }, video: { readyState: 2, videoWidth: 1602, videoHeight: 932 },
+  });
+  context.state.captureSession = titledCapture;
+  await context.startDockCursorlessCaptureForTest(titledCapture);
+  assert.deepEqual({ ...cursorlessStartArguments[1] }, { x: 400, y: 200, size: 300 }, 'The crop is placed in the game picture, without the title bar.');
+  assert.deepEqual({ ...cursorlessStartArguments[2] }, { width: 1600, height: 900 });
+  await context.stopDockCursorlessCaptureForTest(titledCapture);
 
   const snapshotCapture = captureSession();
   snapshotCapture.dock = true;
@@ -470,9 +547,36 @@ async function main() {
   const mainSource = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.cjs'), 'utf8');
   assert.match(mainSource, /!\['starting', 'armed'\]\.includes\(capture\.phase\)/, 'The native cursor-free source accepts both armed snapshots and starting recordings.');
   assert.match(mainSource, /event\.sender\.setBackgroundThrottling\(false\);\s+if \(dockContext\)/, 'App capture must keep its recording timer at full rate while CK3 owns focus.');
-  assert.match(mainSource, /if \(released && capture\?\.ownerWebContentsId === mainWindowWebContentsId\) \{\s+mainWindow\?\.webContents\.setBackgroundThrottling\(true\);\s+\}/, 'Every completed app or dock capture must restore normal throttling.');
-  assert.match(mainSource, /if \(ownerWebContentsId === mainWindowWebContentsId\) mainWindow\?\.webContents\.setBackgroundThrottling\(true\);/, 'Renderer teardown must restore normal throttling for app and dock captures.');
-  console.log('Live capture lifecycle test passed: stale work isolation, background capture timing, abortable dock startup, late resource cleanup, accurate recording, and modal cleanup.');
+  assert.match(mainSource, /if \(released && capture\?\.ownerWebContentsId === mainWindowWebContentsId\) restoreGalleryThrottling\(\);/, 'Every completed app or dock capture must restore normal throttling.');
+  assert.match(mainSource, /if \(ownerWebContentsId === mainWindowWebContentsId\) restoreGalleryThrottling\(\);/, 'Renderer teardown must restore normal throttling for app and dock captures.');
+  const throttling = [];
+  const mainProcess = vm.createContext({ mainWindow: null });
+  vm.runInContext(mainSource.match(/function restoreGalleryThrottling\(\) \{[\s\S]*?\n\}/)[0], mainProcess);
+  mainProcess.restoreGalleryThrottling();
+  /* The title bar's X destroys the page first, window.destroy() the window itself. */
+  const destroyed = () => { throw new TypeError('Object has been destroyed'); };
+  mainProcess.mainWindow = { isDestroyed: () => false, webContents: { isDestroyed: () => true, setBackgroundThrottling: destroyed } };
+  assert.doesNotThrow(() => mainProcess.restoreGalleryThrottling(), 'Closing the gallery during a capture must not touch its destroyed page.');
+  mainProcess.mainWindow = { isDestroyed: () => true, get webContents() { return destroyed(); } };
+  assert.doesNotThrow(() => mainProcess.restoreGalleryThrottling(), 'Closing the gallery during a capture must not touch its destroyed window.');
+  mainProcess.mainWindow = { isDestroyed: () => false, webContents: { isDestroyed: () => false, setBackgroundThrottling: (value) => throttling.push(value) } };
+  mainProcess.restoreGalleryThrottling();
+  assert.deepEqual(throttling, [true]);
+
+  /* Without this answer a dock portrait would be framed in the whole window, title bar included. */
+  let gameAreaHandler = null;
+  const areaProcess = vm.createContext({
+    ipcMain: { handle: (channel, handler) => { if (channel === 'capture:game-area') gameAreaHandler = handler; } },
+    requireCaptureOwner: (event, sessionId) => event.captures[sessionId],
+    ensureGameDock: () => ({ captureArea: (gameHwnd) => ({ of: gameHwnd }) }),
+  });
+  vm.runInContext(mainSource.match(/ipcMain\.handle\('capture:game-area',[\s\S]*?\n\}\);/)[0], areaProcess);
+  const captures = { dock: { dockDraftId: 'draft', gameHwnd: '42' }, gallery: { gameHwnd: '42' } };
+  assert.deepEqual({ ...gameAreaHandler({ captures }, 'dock') }, { of: '42' }, 'A dock capture learns where CK3 shows its picture.');
+  assert.equal(gameAreaHandler({ captures }, 'gallery'), null, 'A capture from the gallery uses the whole video.');
+  const preloadSource = fs.readFileSync(path.join(__dirname, '..', 'electron', 'preload.cjs'), 'utf8');
+  assert.match(preloadSource, /captureGameArea: \(sessionId\) => ipcRenderer\.invoke\('capture:game-area', sessionId\)/);
+  console.log('Live capture lifecycle test passed: stale work isolation, background capture timing, windowed dock framing, abortable dock startup, late resource cleanup, accurate recording, and modal cleanup.');
 }
 
 main().catch((error) => { console.error(error); process.exitCode = 1; });

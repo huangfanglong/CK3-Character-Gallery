@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { GameDock } = require('../electron/game-dock.cjs');
 const { GameDockService } = require('../electron/game-dock-service.cjs');
 
 function fixture(options = {}) {
@@ -286,10 +287,11 @@ function fixture(options = {}) {
   focusReturn.service.destroy();
 
   const viewGallery = fixture();
+  const liveUndoUntil = Date.now() + 18_000;
   Object.assign(viewGallery.dock.state, {
     mode: 'success', draftId: 'draft-saved', characterId: 'character-saved', characterName: 'Aella',
     dnaReady: true, dnaAttached: true, undoUntil: Date.now() + 12_000,
-    liveUndoUntil: Date.now() + 18_000, liveApplyId: 'live-apply-saved',
+    liveUndoUntil, liveApplyId: 'live-apply-saved',
   });
   viewGallery.service.draftDna = validDna;
   const viewed = await viewGallery.service.handleCommand({ operationId: 'op-view-gallery', type: 'view-gallery', payload: {} });
@@ -303,11 +305,36 @@ function fixture(options = {}) {
   assert.equal(viewGallery.dock.state.characterName, '');
   assert.equal(viewGallery.dock.state.dnaReady, false);
   assert.equal(viewGallery.dock.state.undoUntil, 0);
-  assert.equal(viewGallery.dock.state.liveUndoUntil, 0);
-  assert.equal(viewGallery.dock.state.liveApplyId, '');
+  assert.equal(viewGallery.dock.state.liveUndoUntil, liveUndoUntil, 'Closing a saved draft must not remove the Undo of DNA applied in CK3.');
+  assert.equal(viewGallery.dock.state.liveApplyId, 'live-apply-saved');
   assert.equal(viewGallery.service.draftDna, '');
   assert.deepEqual(viewGallery.cancellations, [{ draftId: 'draft-saved', reason: 'cancelled', operationIds: [] }], 'The confirmed draft is cleared in the renderer too.');
   viewGallery.service.destroy();
+
+  /* The dock stores its destination by name, so a rename has to carry the old name. */
+  const renaming = fixture();
+  renaming.dock.setLibrary = GameDock.prototype.setLibrary;
+  renaming.service.syncLibrary([{ name: 'Alpha' }, { name: 'Court' }]);
+  assert.equal(renaming.dock.state.collection, 'Court');
+  renaming.service.syncLibrary([{ name: 'Alpha' }, { name: 'Court of Tunis', previousName: 'Court' }]);
+  assert.equal(renaming.dock.state.collection, 'Court of Tunis', 'The destination follows its renamed collection.');
+  assert.equal(renaming.dock.preferences.collection, 'Court of Tunis', 'The saved destination follows it too.');
+  renaming.service.syncLibrary([{ name: 'First', previousName: 'Alpha' }, { name: 'Court of Tunis' }]);
+  assert.equal(renaming.dock.state.collection, 'Court of Tunis', 'Renaming another collection leaves the destination alone.');
+  renaming.service.syncLibrary([{ name: 'First' }]);
+  assert.equal(renaming.dock.state.collection, 'First', 'A deleted destination still falls back to an existing collection.');
+  renaming.dock.game = { hwnd: '42', bounds: { x: 0, y: 0, width: 1000, height: 500 }, clientBounds: { x: 0, y: 100, width: 1000, height: 400 } };
+  assert.deepEqual(renaming.service.captureArea('42'), { x: 0, y: 100, width: 1000, height: 400, frameWidth: 1000, frameHeight: 500 });
+  assert.equal(renaming.service.captureArea('99'), null, 'Another window never supplies the area of this capture.');
+  renaming.service.destroy();
+
+  /* CK3 can restart while an error is on screen. Try again has to carry its new window. */
+  const restarted = fixture();
+  Object.assign(restarted.dock.state, { mode: 'error', draftId: 'draft-restarted' });
+  restarted.dock.game = { hwnd: '77' };
+  assert.equal((await restarted.service.handleCommand({ operationId: 'op-retry-restarted', type: 'retry', payload: {} })).ok, true);
+  assert.deepEqual([restarted.commands.at(-1).type, restarted.commands.at(-1).payload.gameHwnd], ['retry', '77']);
+  restarted.service.destroy();
 
   const failedView = fixture({ autoRespond: false });
   Object.assign(failedView.dock.state, { mode: 'success', draftId: 'draft-saved', characterId: 'character-saved' });
@@ -324,5 +351,5 @@ function fixture(options = {}) {
   blocked.service.destroy();
   valid.service.destroy();
   fast.service.destroy();
-  console.log('Game dock service tests passed: clipboard scoping, forwarding, preferences, focus-independent cancellation, saved-character capture cancel, bounded requests, stale-result rejection, and cleanup.');
+  console.log('Game dock service tests passed: clipboard scoping, forwarding, preferences, focus-independent cancellation, saved-character capture cancel, bounded requests, stale-result rejection, renamed destinations, and cleanup.');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

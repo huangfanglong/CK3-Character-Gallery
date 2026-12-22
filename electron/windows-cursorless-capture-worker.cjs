@@ -12,6 +12,7 @@ function createWindowsCursorlessApi(koffi) {
   koffi.alias('CURSORLESS_CAPTURE_HBITMAP', HANDLE);
   koffi.alias('CURSORLESS_CAPTURE_HGDIOBJ', HANDLE);
   koffi.struct('CURSORLESS_CAPTURE_RECT', { left: 'long', top: 'long', right: 'long', bottom: 'long' });
+  koffi.struct('CURSORLESS_CAPTURE_POINT', { x: 'long', y: 'long' });
   koffi.struct('CURSORLESS_CAPTURE_BITMAPINFOHEADER', {
     size: 'uint32_t', width: 'int32_t', height: 'int32_t', planes: 'uint16_t', bitCount: 'uint16_t',
     compression: 'uint32_t', sizeImage: 'uint32_t', xPelsPerMeter: 'int32_t', yPelsPerMeter: 'int32_t',
@@ -23,6 +24,8 @@ function createWindowsCursorlessApi(koffi) {
   const gdi32 = koffi.load('gdi32.dll');
   return {
     getWindowRect: user32.func('bool __stdcall GetWindowRect(CURSORLESS_CAPTURE_HANDLE hwnd, _Out_ CURSORLESS_CAPTURE_RECT *rect)'),
+    getClientRect: user32.func('bool __stdcall GetClientRect(CURSORLESS_CAPTURE_HANDLE hwnd, _Out_ CURSORLESS_CAPTURE_RECT *rect)'),
+    clientToScreen: user32.func('bool __stdcall ClientToScreen(CURSORLESS_CAPTURE_HANDLE hwnd, _Inout_ CURSORLESS_CAPTURE_POINT *point)'),
     printWindow: user32.func('bool __stdcall PrintWindow(CURSORLESS_CAPTURE_HANDLE hwnd, CURSORLESS_CAPTURE_HDC dc, uint32_t flags)'),
     getDC: user32.func('CURSORLESS_CAPTURE_HDC __stdcall GetDC(CURSORLESS_CAPTURE_HANDLE hwnd)'),
     releaseDC: user32.func('int __stdcall ReleaseDC(CURSORLESS_CAPTURE_HANDLE hwnd, CURSORLESS_CAPTURE_HDC dc)'),
@@ -56,22 +59,46 @@ class WindowsCursorlessFrameSource {
     this.hwndText = options.gameHwnd;
     this.hwnd = BigInt(options.gameHwnd);
     this.crop = { x: options.crop.x, y: options.crop.y, size: options.crop.size };
+    this.sourceSize = options.sourceSize || null;
     this.width = options.width || 450;
     this.height = options.height || 450;
     this.api = options.api || createWindowsCursorlessApi(options.koffi || require('koffi'));
     this.resources = null;
   }
 
+  /* Converts the crop to the image PrintWindow draws. The crop is placed in CK3's own
+     picture as captured, which Chromium shrinks on displays with a larger UI scale.
+     PrintWindow draws the full-size window around that picture as well: its title bar, its
+     borders, and the invisible resize borders outside them. */
+  windowCrop(rect) {
+    const client = {};
+    const origin = { x: 0, y: 0 };
+    if (!this.api.getClientRect(this.hwnd, client) || !this.api.clientToScreen(this.hwnd, origin)) return null;
+    const width = client.right;
+    const height = client.bottom;
+    const source = this.sourceSize || { width, height };
+    /* Video dimensions are even, so a full-size video can lack one row or column. */
+    const shrunk = width - source.width > 1 || height - source.height > 1;
+    const scaleX = shrunk ? width / source.width : 1;
+    const scaleY = shrunk ? height / source.height : 1;
+    const x = Math.round(this.crop.x * scaleX);
+    const y = Math.round(this.crop.y * scaleY);
+    const size = Math.max(1, Math.floor(this.crop.size * Math.min(scaleX, scaleY)));
+    if (x + size > width || y + size > height) return null;
+    return { x: x + origin.x - rect.left, y: y + origin.y - rect.top, size };
+  }
+
   open() {
     if (this.resources) return;
-    const resources = { windowDC: null, sourceDC: null, targetDC: null, sourceBitmap: null, targetBitmap: null, previousSource: null, previousTarget: null, width: 0, height: 0 };
+    const resources = { windowDC: null, sourceDC: null, targetDC: null, sourceBitmap: null, targetBitmap: null, previousSource: null, previousTarget: null, crop: null, width: 0, height: 0 };
     this.resources = resources;
     try {
       const rect = {};
       if (!this.api.getWindowRect(this.hwnd, rect)) throw new Error('The CK3 capture window is no longer available.');
       resources.width = rect.right - rect.left;
       resources.height = rect.bottom - rect.top;
-      if (resources.width < 1 || resources.height < 1 || this.crop.x + this.crop.size > resources.width || this.crop.y + this.crop.size > resources.height) throw new Error('The portrait frame no longer fits the CK3 window.');
+      resources.crop = resources.width > 0 && resources.height > 0 ? this.windowCrop(rect) : null;
+      if (!resources.crop) throw new Error('The portrait frame no longer fits the CK3 window.');
       resources.windowDC = this.api.getDC(this.hwnd);
       resources.sourceDC = this.api.createCompatibleDC(resources.windowDC);
       resources.targetDC = this.api.createCompatibleDC(resources.windowDC);
@@ -95,7 +122,8 @@ class WindowsCursorlessFrameSource {
     /* PrintWindow renders the window itself, not the composited desktop cursor.
        PW_RENDERFULLCONTENT is required for CK3's hardware-rendered DirectX content. */
     if (!this.api.printWindow(this.hwnd, resources.sourceDC, PW_RENDERFULLCONTENT)) throw new Error('Windows could not render the CK3 window without the cursor.');
-    if (!this.api.stretchBlt(resources.targetDC, 0, 0, this.width, this.height, resources.sourceDC, this.crop.x, this.crop.y, this.crop.size, this.crop.size, SRCCOPY)) throw new Error('Windows could not scale the cursor-free portrait.');
+    const { crop } = resources;
+    if (!this.api.stretchBlt(resources.targetDC, 0, 0, this.width, this.height, resources.sourceDC, crop.x, crop.y, crop.size, crop.size, SRCCOPY)) throw new Error('Windows could not scale the cursor-free portrait.');
     const pixels = Buffer.allocUnsafe(this.width * this.height * 4);
     const info = cursorlessBitmapInfo(this.api, this.width, this.height);
     if (this.api.getDIBits(resources.targetDC, resources.targetBitmap, 0, this.height, pixels, info, 0) !== this.height) throw new Error('Windows could not read the cursor-free portrait pixels.');

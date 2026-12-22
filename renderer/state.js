@@ -39,6 +39,7 @@ const state = {
   previewArchive: null,
   dataDirectory: '',
   startupWarning: '',
+  libraryError: '',
   modal: null,
   importFolder: null,
   activeMenu: null,

@@ -18,7 +18,10 @@ const context = {
   render() {}, showToast() {}, cancelBatchSelection() {},
   isValidCk3Dna: (value) => typeof value === 'string' && Boolean(value),
   readableError: (error, fallback) => error?.message || fallback,
-  normalizedCaptureCrop: (crop, width, height) => ({ centerX: (crop.x + crop.size / 2) / width, centerY: (crop.y + crop.size / 2) / height, size: crop.size / Math.min(width, height) }),
+  dockCaptureFraming: ({ crop, video }) => ({
+    crop: { centerX: (crop.x + crop.size / 2) / video.videoWidth, centerY: (crop.y + crop.size / 2) / video.videoHeight, size: crop.size / Math.min(video.videoWidth, video.videoHeight) },
+    sourceSize: { width: video.videoWidth, height: video.videoHeight },
+  }),
   characterForPortraitTarget(target) { return context.state.galleries.find((gallery) => gallery.name === target?.galleryName)?.characters.find((character) => character.id === target?.characterId) || null; },
   resetSelection(id = null) { context.state.activeId = id; context.state.focusContext = 'character'; context.state.selectedVariantIndex = null; },
   cleanupUnusedPortraits: async (paths) => { context.deletedImages.push(...paths); return 0; },
@@ -48,6 +51,8 @@ for (const file of ['character-records.js', 'game-dock-workflow.js']) vm.runInCo
   assert.equal(character.name, 'Ragnhild of Jorvik', 'Creation uses the name edited inline in the dock.');
   assert.equal(character.dna, 'valid-dna');
   assert.equal(context.dockUpdates.at(-1).mode, 'framing');
+  assert.deepEqual({ ...context.dockUpdates.at(-1).sourceSize }, { width: 1000, height: 500 }, 'Framing publishes the area the dock can frame.');
+  assert.equal(context.dockUpdates.at(-1).crop.centerX, .35);
   assert.equal(context.dockUpdates.at(-1).loopSearchSeconds, 2, 'Framing publishes the capture session’s current loop-search setting.');
   assert.equal(context.state.activeId, null);
   const loopSearch = await context.processGameDockCommand({ operationId: 'loop-1', type: 'set-loop-search', payload: { draftId: 'draft-1', seconds: 7 } });
@@ -155,6 +160,29 @@ for (const file of ['character-records.js', 'game-dock-workflow.js']) vm.runInCo
   assert.equal(retryCharacter.modified, createdModified + 1);
   assert.equal(context.state.galleries[0].characters.at(-1), retryCharacter);
 
+  /* CK3 gets a new window when it restarts, so the failed action must not go back to the old one. */
+  context.state.captureSession = null;
+  const workingCapture = context.startDockLiveCapture;
+  const attemptedWindows = [];
+  let currentWindow = '200';
+  context.startDockLiveCapture = async (workflow, gameHwnd) => {
+    attemptedWindows.push(gameHwnd);
+    if (gameHwnd !== currentWindow) throw new Error('The foreground CK3 window has changed. Start the capture again.');
+    return workingCapture(workflow, gameHwnd);
+  };
+  const beforeRestart = context.state.galleries[0].characters.length;
+  const lostWindow = await context.processGameDockCommand({ operationId: 'op-restart-1', type: 'create-record', payload: { draftId: 'draft-restart', dna: 'dna-restart', collection: 'Court', gameHwnd: '100' } });
+  assert.equal(lostWindow.ok, false);
+  const afterRestart = await context.processGameDockCommand({ operationId: 'op-restart-2', type: 'retry', payload: { draftId: 'draft-restart', gameHwnd: '200' } });
+  assert.equal(afterRestart.ok, true, JSON.stringify(afterRestart));
+  assert.deepEqual(attemptedWindows, ['100', '200'], 'Try again uses the CK3 window that is open now.');
+  assert.equal(context.state.galleries[0].characters.length, beforeRestart + 1, 'The retry frames the character that was already saved.');
+  context.state.captureSession = null;
+  currentWindow = '300';
+  assert.equal((await context.processGameDockCommand({ operationId: 'op-restart-3', type: 'retry', payload: { draftId: 'draft-restart', gameHwnd: '' } })).ok, false);
+  assert.equal(attemptedWindows.at(-1), '200', 'Without a current window the last known one is checked again.');
+  context.startDockLiveCapture = workingCapture;
+
   context.state.captureSession = null;
   const stalledCount = context.state.galleries[0].characters.length;
   let lateCapture = null;
@@ -243,5 +271,42 @@ for (const file of ['character-records.js', 'game-dock-workflow.js']) vm.runInCo
   context.state.gameDockPreferences.collection = 'Deleted preference';
   context.publishDockState();
   assert.equal(context.dockUpdates.at(-1).collection, 'Court', 'A stale dock preference cannot override the available real collections.');
-  console.log('Game dock workflow tests passed: creation, Undo, snapshots, safe retry, cancellation, duplicate prevention, and persistent dock destinations.');
+
+  const librarySyncs = [];
+  context.desktop.syncGameDockLibrary = async (collections) => { librarySyncs.push(JSON.parse(JSON.stringify(collections))); return true; };
+  context.syncGameDockLibrary();
+  assert.deepEqual(librarySyncs.at(-1), [{ name: 'Court' }, { name: 'Sidecasts' }]);
+  vm.runInContext("dockWorkflow = { draftId: 'renamed-draft', galleryName: 'Court' };", context);
+  context.state.galleries[0].name = 'Court of Tunis';
+  context.syncGameDockLibrary();
+  assert.deepEqual(librarySyncs.at(-1), [{ name: 'Court of Tunis', previousName: 'Court' }, { name: 'Sidecasts' }], 'The dock learns which collection was renamed.');
+  assert.equal(vm.runInContext('dockWorkflow.galleryName', context), 'Court of Tunis', 'An open draft follows the rename too.');
+  context.syncGameDockLibrary();
+  assert.deepEqual(librarySyncs.at(-1), [{ name: 'Court of Tunis' }, { name: 'Sidecasts' }], 'A rename is reported once.');
+
+  /* Try again repeats the stored action. Its destination follows a rename, but never becomes
+     another collection: a deleted one has to be reported. */
+  vm.runInContext('dockWorkflow = null; dockActiveCreate = null;', context);
+  context.state.captureSession = null;
+  context.state.modal = 'open editor';
+  const recordsIn = (index) => context.state.galleries[index].characters.length;
+  const [beforeRename, elsewhere] = [recordsIn(0), recordsIn(1)];
+  const refused = await context.processGameDockCommand({ operationId: 'op-rename-1', type: 'create-record', payload: { draftId: 'draft-rename', dna: 'dna-rename', collection: 'Court of Tunis', gameHwnd: '1', frame: false } });
+  assert.equal(refused.ok, false);
+  context.state.modal = null;
+  context.state.galleries[0].name = 'Tunis';
+  context.syncGameDockLibrary();
+  const renamedRetry = await context.processGameDockCommand({ operationId: 'op-rename-2', type: 'retry', payload: { draftId: 'draft-rename', collection: 'Tunis' } });
+  assert.equal(renamedRetry.ok, true, JSON.stringify(renamedRetry));
+  assert.deepEqual([recordsIn(0), recordsIn(1)], [beforeRename + 1, elsewhere], 'Try again saves into the renamed collection.');
+  vm.runInContext('dockWorkflow = null; dockActiveCreate = null;', context);
+  context.state.modal = 'open editor';
+  await context.processGameDockCommand({ operationId: 'op-delete-1', type: 'create-record', payload: { draftId: 'draft-delete', dna: 'dna-delete', collection: 'Tunis', gameHwnd: '1', frame: false } });
+  context.state.modal = null;
+  context.state.galleries.shift();
+  context.syncGameDockLibrary();
+  const deletedRetry = await context.processGameDockCommand({ operationId: 'op-delete-2', type: 'retry', payload: { draftId: 'draft-delete', collection: 'Sidecasts' } });
+  assert.equal(deletedRetry.ok, false, 'The destination was deleted meanwhile.');
+  assert.equal(recordsIn(0), elsewhere, 'Try again never saves into a collection the user did not choose.');
+  console.log('Game dock workflow tests passed: creation, Undo, snapshots, safe retry, CK3 restarts, cancellation, duplicate prevention, renamed collections, and persistent dock destinations.');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

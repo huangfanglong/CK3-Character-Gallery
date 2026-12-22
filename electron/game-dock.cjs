@@ -27,6 +27,20 @@ function gameDockBounds(game) {
   return { x: Math.round(bounds.x), y: Math.round(bounds.y), width: Math.round(bounds.width), height: Math.round(bounds.height) };
 }
 
+/* Where CK3's own picture sits inside its window, in physical pixels. The dock covers only
+   that picture, while a captured video can also contain the title bar and borders. */
+function gameClientArea(game) {
+  const frame = game?.bounds;
+  const client = game?.clientBounds;
+  if (![frame?.x, frame?.y, frame?.width, frame?.height, client?.x, client?.y, client?.width, client?.height].every(Number.isFinite)) return null;
+  const left = Math.max(0, client.x - frame.x);
+  const top = Math.max(0, client.y - frame.y);
+  const right = Math.min(frame.width, client.x + client.width - frame.x);
+  const bottom = Math.min(frame.height, client.y + client.height - frame.y);
+  if (right <= left || bottom <= top) return null;
+  return { x: left, y: top, width: right - left, height: bottom - top, frameWidth: frame.width, frameHeight: frame.height };
+}
+
 function gameDockWindowBounds(game, screen) {
   const physical = gameDockBounds(game);
   if (!physical || typeof screen?.screenToDipRect !== 'function') return physical;
@@ -495,6 +509,7 @@ class GameDock {
 module.exports = {
   GameDock,
   dockSurfaceBounds,
+  gameClientArea,
   gameDockBounds,
   gameDockWindowBounds,
   normalizeDockPreferences,

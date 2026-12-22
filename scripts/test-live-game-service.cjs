@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { GameDockService } = require('../electron/game-dock-service.cjs');
+const { LiveGameEngine } = require('../electron/live-game-engine.cjs');
 const { liveFixture } = require('./live-game-fixture.cjs');
 
 function fixture(preferencesPath = '', preferences = { enabled: true, position: 'center', collection: 'Court', liveLink: { decision: 'undecided', enabled: false } }, loadSaved = false) {
@@ -24,8 +25,8 @@ function fixture(preferencesPath = '', preferences = { enabled: true, position: 
       this.enabled = value;
       return value;
     },
-    async detect() {
-      this.calls.push(['detect']);
+    async detect(_game, resumed) {
+      this.calls.push(['detect', resumed]);
       if (!this.enabled) throw new Error('Live Game Link is turned off.');
       if (this.targetClosed) throw new Error('The CK3 character window is closed.');
       return { target: { id: 1, name: 'Aella', nameIsKey: true } };
@@ -96,13 +97,51 @@ function fixture(preferencesPath = '', preferences = { enabled: true, position: 
     assert.equal(app.dock.state.liveTargetAvailable, false, 'A closed character window disables live actions without opening an error.');
     assert.equal(app.dock.state.mode, 'compact');
     assert.equal(app.dock.state.error || '', '');
-    const hiddenDetections = app.bridge.calls.filter(([action]) => action === 'detect').length;
+    const detections = () => app.bridge.calls.filter(([action]) => action === 'detect').map(([, resumed]) => resumed);
+    assert.deepEqual(detections(), [true, false], 'Only the first poll starts without the waits.');
+    const hiddenDetections = detections().length;
     app.dock.state.visible = false;
     assert.equal(await app.service.refreshLiveTarget(), false);
-    assert.equal(app.bridge.calls.filter(([action]) => action === 'detect').length, hiddenDetections, 'A hidden dock performs no game detection.');
+    assert.equal(detections().length, hiddenDetections, 'A hidden dock performs no game detection.');
     app.dock.state.visible = true;
     app.bridge.targetClosed = false;
     assert.equal(await app.service.refreshLiveTarget(), true, 'Detection recovers when the character window reopens.');
+    assert.equal(detections().at(-1), true, 'The first poll after returning to CK3 starts without the waits.');
+    await app.service.refreshLiveTarget();
+    app.service.notifyGameLoss();
+    await app.service.refreshLiveTarget();
+    await app.service.refreshLiveTarget();
+    assert.deepEqual(detections().slice(-3), [false, true, false], 'Leaving CK3 counts even when no poll falls into that moment.');
+
+    /* Import and Apply stay disabled until a character is found. A failed setup therefore
+       has to recover through the dock itself, not through an action nobody can choose. */
+    {
+      const recovering = fixture('', { enabled: true, position: 'center', collection: 'Court', liveLink: { decision: 'enabled', enabled: true } });
+      const game = liveFixture();
+      let clock = 10_000;
+      let setupError = new Error('A mod descriptor is missing.');
+      const engine = new LiveGameEngine({ process: game.process, readFile: async () => game.pe.buffer, now: () => clock });
+      engine.loadCatalog = async () => { if (setupError) throw setupError; return game.catalog; };
+      await engine.setEnabled(true);
+      recovering.bridge.enabled = true;
+      recovering.bridge.detect = (identity, resumed) => engine.detect(identity, resumed);
+      Object.assign(recovering.dock.game, { processId: game.game.pid, executablePath: game.game.executablePath });
+      Object.assign(recovering.dock.state, { visible: true, connected: true });
+      recovering.service.serviceStarted = true;
+      const poll = () => { clock += 1000; return recovering.service.refreshLiveTarget(); };
+      for (let second = 0; second < 100; second += 1) await poll();
+      assert.equal(recovering.dock.state.liveTargetAvailable, false);
+      assert.equal(recovering.dock.state.mode, 'compact', 'A failing setup never opens an error on its own.');
+      setupError = null;
+      assert.equal(await poll(), false, 'After many failures the poll is still waiting.');
+      recovering.dock.state.visible = false;
+      await poll();
+      recovering.dock.state.visible = true;
+      assert.equal(await poll(), true, 'Switching to the gallery and back to CK3 tries again at once.');
+      assert.equal(recovering.dock.state.liveDetectedName, 'Aella');
+      await engine.setEnabled(false);
+      recovering.service.destroy();
+    }
     app.service.serviceStarted = false;
     app.service.syncLiveTargetPolling();
     assert.equal(app.dock.state.liveTargetAvailable, false);
@@ -346,6 +385,104 @@ function fixture(preferencesPath = '', preferences = { enabled: true, position: 
       assert.equal(expiring.service.liveUndoTimer, null);
     } finally { expiring.service.destroy(); }
 
+    const linkedPreferences = { enabled: true, position: 'center', collection: 'Court', liveLink: { decision: 'enabled', enabled: true } };
+    const undoing = fixture('', linkedPreferences);
+    try {
+      await undoing.service.setLiveLinkChoice(true);
+      undoing.service.syncSelection({ id: 'card-1', name: 'Archived Aella', modified: 6, dna: undoing.dna });
+      assert.equal((await undoing.service.handleCommand({ operationId: 'apply-before-draft', type: 'live-prepare-apply', payload: {} })).ok, true);
+      const { liveUndoUntil } = undoing.dock.state;
+      undoing.setClipboard(undoing.dna);
+      assert.equal((await undoing.service.handleCommand({ operationId: 'draft-after-apply', type: 'quick-add', payload: {} })).ok, true);
+      assert.equal(undoing.dock.state.mode, 'draft');
+      await undoing.service.handleCommand({ operationId: 'cancel-draft-after-apply', type: 'cancel-draft', payload: {} });
+      assert.equal(undoing.dock.state.mode, 'compact');
+      assert.equal(undoing.dock.state.liveUndoUntil, liveUndoUntil, 'Cancelling a Quick Add draft keeps the Undo of the DNA applied before it.');
+      assert.equal(undoing.dock.state.liveTargetName, 'Aella');
+      assert.equal((await undoing.service.handleCommand({ operationId: 'undo-after-draft', type: 'live-undo', payload: {} })).ok, true);
+      assert.equal(undoing.bridge.calls.filter(([action]) => action === 'undo').length, 1);
+      assert.equal(undoing.dock.state.liveUndoUntil, 0);
+    } finally { undoing.service.destroy(); }
+
+    /* Turning the link off closes only what the link itself opened. */
+    const drafting = fixture('', linkedPreferences);
+    try {
+      await drafting.service.setLiveLinkChoice(true);
+      drafting.service.syncSelection({ id: 'card-1', name: 'Archived Aella', modified: 6, dna: drafting.dna });
+      await drafting.service.handleCommand({ operationId: 'apply-before-off', type: 'live-prepare-apply', payload: {} });
+      drafting.setClipboard(drafting.dna);
+      await drafting.service.handleCommand({ operationId: 'draft-before-off', type: 'quick-add', payload: {} });
+      drafting.dock.update({ characterName: 'Typed name' });
+      await drafting.service.setLiveLinkEnabled(false);
+      const { draftId } = drafting.dock.state;
+      assert.deepEqual([drafting.dock.state.mode, draftId, drafting.dock.state.characterName, drafting.dock.state.dnaReady], ['draft', 'draft-live', 'Typed name', true], 'An open draft survives turning the link off.');
+      assert.equal(drafting.service.draftDna, drafting.dna.trim());
+      assert.equal(drafting.dock.state.liveUndoUntil, 0, 'Undo needs the link, so its offer ends.');
+      assert.equal(drafting.dock.state.liveEnabled, false);
+      drafting.dock.update({ mode: 'error', error: 'Finish or cancel the open gallery editor first.', liveRetry: false });
+      await drafting.service.setLiveLinkChoice(false);
+      assert.equal(drafting.dock.state.mode, 'error', 'A failed draft keeps its Try again.');
+      assert.match(drafting.dock.state.error, /gallery editor/);
+      assert.equal(drafting.dock.state.draftId, draftId);
+      await drafting.service.handleCommand({ operationId: 'dismiss-draft', type: 'dismiss', payload: {} });
+
+      await drafting.service.setLiveLinkChoice(true);
+      await drafting.service.handleCommand({ operationId: 'import-before-off', type: 'live-import', payload: {} });
+      await drafting.service.setLiveLinkEnabled(false);
+      assert.equal(drafting.dock.state.mode, 'draft', 'DNA that was already imported stays available.');
+      assert.equal(drafting.dock.state.liveImported, true);
+      assert.equal(drafting.service.draftDna, drafting.dna);
+      await drafting.service.handleCommand({ operationId: 'dismiss-import', type: 'cancel-draft', payload: {} });
+
+      await drafting.service.setLiveLinkChoice(true);
+      drafting.bridge.failImport = true;
+      await drafting.service.handleCommand({ operationId: 'failed-before-off', type: 'live-import', payload: {} });
+      assert.equal(drafting.dock.state.liveRetry, true);
+      await drafting.service.setLiveLinkEnabled(false);
+      assert.deepEqual([drafting.dock.state.mode, drafting.dock.state.error], ['compact', ''], 'An error of the link itself closes with it.');
+
+      /* An action that is refused at once is a live action too: Try again repeats it. */
+      await drafting.service.setLiveLinkChoice(true);
+      drafting.service.syncSelection(null);
+      drafting.setClipboard('');
+      const nothingToApply = await drafting.service.handleCommand({ operationId: 'apply-nothing', type: 'live-prepare-apply', payload: {} });
+      assert.match(nothingToApply.error, /^Copy persistent or Base64 DNA/);
+      assert.deepEqual([drafting.dock.state.mode, drafting.dock.state.liveRetry], ['error', true]);
+      drafting.setClipboard(drafting.dna);
+      const applied = await drafting.service.handleCommand({ operationId: 'apply-copied', type: 'live-retry', payload: {} });
+      assert.equal(applied.ok, true, 'Try again applies the DNA that was copied meanwhile.');
+      assert.equal(drafting.dock.state.mode, 'compact');
+      drafting.setClipboard('');
+      await drafting.service.handleCommand({ operationId: 'apply-nothing-again', type: 'live-prepare-apply', payload: {} });
+      await drafting.service.setLiveLinkEnabled(false);
+      assert.deepEqual([drafting.dock.state.mode, drafting.dock.state.error], ['compact', ''], 'Its error closes with the link as well.');
+      for (const [type, reason] of [['live-import', /^Focus CK3/], ['live-undo', /undo window has expired/]]) {
+        await drafting.service.setLiveLinkChoice(true);
+        const { game } = drafting.dock;
+        drafting.dock.game = { ...game, executablePath: '' };
+        const refused = await drafting.service.handleCommand({ operationId: `refused-${type}`, type, payload: {} });
+        drafting.dock.game = game;
+        assert.match(refused.error, reason);
+        assert.deepEqual([drafting.dock.state.mode, drafting.dock.state.liveRetry], ['error', true], `A refused ${type} offers to try the same action again.`);
+        await drafting.service.setLiveLinkEnabled(false);
+        assert.deepEqual([drafting.dock.state.mode, drafting.dock.state.error], ['compact', ''], `The error of a refused ${type} closes with the link.`);
+      }
+
+      await drafting.service.setLiveLinkChoice(true);
+      drafting.bridge.failImport = true;
+      await drafting.service.handleCommand({ operationId: 'failed-again', type: 'live-import', payload: {} });
+      let finishRetry;
+      drafting.bridge.pendingImport = new Promise((_resolve, reject) => { finishRetry = reject; });
+      const retrying = drafting.service.handleCommand({ operationId: 'retry-before-off', type: 'live-retry', payload: {} });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual([drafting.dock.state.mode, drafting.dock.state.busy], ['error', true], 'A running retry still shows the panel it was started from.');
+      await drafting.service.setLiveLinkEnabled(false);
+      assert.deepEqual([drafting.dock.state.mode, drafting.dock.state.busy], ['compact', false], 'Turning the link off during a retry cannot leave a busy panel.');
+      finishRetry(new Error('Live Game Link was turned off.'));
+      assert.equal((await retrying).cancelled, true);
+      assert.equal(drafting.dock.state.mode, 'compact');
+    } finally { drafting.service.destroy(); }
+
     const synchronized = fixture('', { enabled: true, position: 'center', collection: 'Court', liveLink: { decision: 'enabled', enabled: true } });
     try {
       await synchronized.service.setLiveLinkChoice(true);
@@ -354,6 +491,28 @@ function fixture(preferencesPath = '', preferences = { enabled: true, position: 
       await assert.rejects(synchronized.service.setLiveLinkChoice(true), /startup failure/);
       assert.equal(synchronized.dock.state.liveEnabled, true, 'A failed enable still synchronizes the saved preference back to the dock.');
     } finally { synchronized.service.destroy(); }
-    console.log('Live game service tests passed: consent, bounded command recovery, startup retry, toggle synchronization, import/apply, undo, and stale-operation isolation.');
+
+    /* The service builds its own dock and has to hear from it each time CK3 leaves the front. */
+    const dockModule = require('../electron/game-dock.cjs');
+    const servicePath = require.resolve('../electron/game-dock-service.cjs');
+    const { GameDock } = dockModule;
+    const leaving = fixture('', linkedPreferences);
+    let dockOptions = null;
+    dockModule.GameDock = class { constructor(options) { dockOptions = options; return leaving.dock; } };
+    delete require.cache[servicePath];
+    const { GameDockService: FreshService } = require(servicePath);
+    dockModule.GameDock = GameDock;
+    const started = new FreshService({ preferences: linkedPreferences, liveBridge: leaving.bridge, clipboard: { readText: () => '' }, getMainContents: () => null });
+    try {
+      await started.start();
+      Object.assign(leaving.dock.state, { visible: true, connected: true });
+      const polled = async () => { await started.refreshLiveTarget(); return leaving.bridge.calls.at(-1); };
+      await polled();
+      assert.deepEqual(await polled(), ['detect', false]);
+      dockOptions.onGameLoss();
+      assert.deepEqual(await polled(), ['detect', true], 'Returning to CK3 must reach the search for its character.');
+    } finally { started.destroy(); }
+    leaving.service.destroy();
+    console.log('Live game service tests passed: consent, bounded command recovery, startup retry, toggle synchronization, drafts that outlive the link, import/apply, undo, and stale-operation isolation.');
   } finally { app.service.destroy(); fs.rmSync(directory, { recursive: true, force: true }); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

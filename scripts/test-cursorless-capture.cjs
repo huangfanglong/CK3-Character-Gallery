@@ -20,7 +20,10 @@ function fakeNativeApi() {
   let bitmap = 0;
   const api = {
     rect: { left: 0, top: 0, right: 1600, bottom: 900 },
+    client: { x: 0, y: 0, width: 1600, height: 900 },
     getWindowRect(_hwnd, output) { Object.assign(output, this.rect); return true; },
+    getClientRect(_hwnd, output) { if (this.client) Object.assign(output, { left: 0, top: 0, right: this.client.width, bottom: this.client.height }); return Boolean(this.client); },
+    clientToScreen(_hwnd, point) { point.x += this.client.x; point.y += this.client.y; return true; },
     printWindow(...args) { calls.print.push(args); return true; },
     getDC: () => 'window-dc',
     releaseDC(...args) { calls.releaseDCs.push(args); return 1; },
@@ -79,6 +82,16 @@ async function managerTests() {
   const cancelledAssertion = assert.rejects(cancelled, { name: 'AbortError' });
   await capture.stop('session-4');
   await cancelledAssertion;
+  let workerSettings = null;
+  const measured = new CursorlessCapture({ workerFactory: (_path, settings) => { workerSettings = settings; const worker = new FakeWorker(); workers.push(worker); return worker; }, logger: { error() {} } });
+  const measuring = measured.start({ sessionId: 'session-5', gameHwnd: '42', crop: { x: 400, y: 200, size: 300 }, sourceSize: { width: 1600, height: 900 }, onFrame() {} });
+  workers.at(-1).emit('message', { type: 'frame', sequence: 1, pixels: fakeFrame() });
+  await measuring;
+  assert.deepEqual(workerSettings.workerData.cursorlessCapture.sourceSize, { width: 1600, height: 900 }, 'The worker learns the size of the picture the crop was measured in.');
+  await measured.destroy();
+  assert.throws(() => capture.start({ sessionId: 'outside-picture', gameHwnd: '42', crop: { x: 1400, y: 0, size: 450 }, sourceSize: { width: 1600, height: 900 }, onFrame() {} }), /crop is invalid/);
+  assert.throws(() => capture.start({ sessionId: 'bad-picture', gameHwnd: '42', crop: { x: 0, y: 0, size: 450 }, sourceSize: { width: 0, height: 900 }, onFrame() {} }), /crop is invalid/);
+
   assert.throws(() => capture.start({ sessionId: 'bad-crop', gameHwnd: '42', crop: { x: -1, y: 0, size: 450 }, onFrame() {} }), /crop is invalid/);
   await capture.destroy();
 }
@@ -111,10 +124,28 @@ function nativeSourceTests() {
   const outside = new WindowsCursorlessFrameSource({ gameHwnd: '42', crop: { x: 1400, y: 0, size: 450 }, api: invalid.api, platform: 'win32' });
   assert.throws(() => outside.open(), /no longer fits/);
   assert.equal(outside.resources, null);
+
+  /* PrintWindow draws the whole window rectangle. The crop is placed in the game's own
+     picture inside it, which can have been captured smaller than it is. */
+  const sourceCrop = (rect, client, crop, sourceSize) => {
+    const native = fakeNativeApi();
+    Object.assign(native.api, { rect, client });
+    const frameSource = new WindowsCursorlessFrameSource({ gameHwnd: '42', crop, sourceSize, api: native.api, platform: 'win32' });
+    try { frameSource.capture(); }
+    finally { frameSource.close(); }
+    return native.calls.stretch[0].slice(6, 10);
+  };
+  const windowRect = { left: 120, top: 80, right: 1736, bottom: 1019 };
+  const gamePicture = { x: 128, y: 111, width: 1600, height: 900 };
+  assert.deepEqual(sourceCrop(windowRect, gamePicture, { x: 400, y: 200, size: 300 }, { width: 1600, height: 900 }), [408, 231, 300, 300], 'The title bar and the window borders shift the crop.');
+  assert.deepEqual(sourceCrop(windowRect, { ...gamePicture, width: 1601, height: 901 }, { x: 400, y: 200, size: 300 }, { width: 1600, height: 900 }), [408, 231, 300, 300], 'A video rounded to even dimensions is not treated as scaled.');
+  assert.deepEqual(sourceCrop({ left: -8, top: -8, right: 2568, bottom: 1400 }, { x: 0, y: 23, width: 2560, height: 1369 }, { x: 199, y: 133, size: 67 }, { width: 1706, height: 913 }), [307, 230, 100, 100], 'A video shrunk by a 150% display scale is mapped back to full size.');
+  assert.throws(() => sourceCrop(windowRect, null, { x: 400, y: 200, size: 300 }, { width: 1600, height: 900 }), /no longer fits/, 'Without the place of the game picture nothing is guessed.');
+  assert.throws(() => sourceCrop({ left: 0, top: 0, right: 1280, bottom: 720 }, { x: 0, y: 0, width: 1280, height: 720 }, { x: 350, y: 0, size: 900 }, { width: 1600, height: 900 }), /no longer fits/);
 }
 
 (async () => {
   nativeSourceTests();
   await managerTests();
-  console.log('Cursor-free capture tests passed: crop geometry, RGBA conversion, native cleanup, first-frame startup, stale isolation, and graceful shutdown.');
+  console.log('Cursor-free capture tests passed: crop geometry, window and display-scale mapping, RGBA conversion, native cleanup, first-frame startup, stale isolation, and graceful shutdown.');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
