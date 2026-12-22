@@ -10,7 +10,8 @@ const electron = require('electron');
 /* Starts the app again while its gallery is open, and again while that gallery is closing. */
 const projectRoot = path.join(__dirname, '..');
 const scratch = process.env.CK3_SECOND_LAUNCH_SCRATCH;
-const PORTABLE_FILE = 'D:\\Games\\CK3 Character Gallery.exe';
+/* The first gallery creates this list before it closes. Each one opened after that adds a line. */
+const launchList = (directory) => path.join(directory, 'launches.txt');
 
 async function waitFor(label, check, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
@@ -38,17 +39,21 @@ async function runInElectron() {
      for a folder of its own, but only true has that effect. */
   assert.equal(require('../package.json').build.portable?.unpackDirName, true, 'Every portable launch needs a folder of its own.');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ck3-second-launch-'));
-  const environment = { ...process.env, CK3_SECOND_LAUNCH_SCRATCH: directory, CK3_GALLERY_TEST_DATA_DIRECTORY: path.join(directory, 'archive'), PORTABLE_EXECUTABLE_FILE: PORTABLE_FILE };
+  /* Stands in for the portable file that the user started. Windows ignores the case of a file
+     name, but a program reports its own as it was started. So the reopened gallery shows
+     whether the app really started this file. */
+  const portableFile = process.platform === 'win32' ? path.join(path.dirname(electron), path.basename(electron).toUpperCase()) : electron;
+  const environment = { ...process.env, CK3_SECOND_LAUNCH_SCRATCH: directory, CK3_GALLERY_TEST_DATA_DIRECTORY: path.join(directory, 'archive'), PORTABLE_EXECUTABLE_FILE: portableFile };
   delete environment.ELECTRON_RUN_AS_NODE;
   try {
     const profile = `--user-data-dir=${path.join(directory, 'profile')}`;
     const result = spawnSync(electron, [__filename, profile], { stdio: 'inherit', env: environment });
     if (result.error) throw result.error;
     assert.equal(result.status, 0, 'The first gallery did not pass its checks.');
-    assert.deepEqual(readJson(path.join(directory, 'relaunches.json')), [{ execPath: PORTABLE_FILE, args: [__filename, profile] }],
-      'Two launches during closing must reopen the gallery once, from the file the user started.');
     const names = await waitFor('the gallery to open again', () => readJson(path.join(directory, 'reopened.json')), 30_000);
     assert.deepEqual(names, ['Saved while closing'], 'The reopened gallery must show the last save of the one that closed.');
+    const launches = fs.readFileSync(launchList(directory), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    assert.deepEqual(launches, [{ file: portableFile, args: [__filename, profile] }], 'Two launches during closing must reopen the gallery once, from the file the user started.');
     console.log('Second launch smoke test passed: one gallery per archive, the open window returns as it was, and a launch during closing opens after the last save.');
   } finally {
     /* The reopened gallery may still be ending. rmSync would not wait for it. */
@@ -78,7 +83,6 @@ async function openGallery() {
 }
 
 async function firstGallery() {
-  const { app } = electron;
   const archive = process.env.CK3_GALLERY_TEST_DATA_DIRECTORY;
   const archiveFile = path.join(archive, 'galleries.json');
   fs.mkdirSync(archive, { recursive: true });
@@ -98,13 +102,7 @@ async function firstGallery() {
   await waitFor('the open gallery to be maximized again', () => gallery.isMaximized(), 3_000);
   assert.equal(fs.readFileSync(archiveFile, 'utf8'), archiveBefore, 'A second launch must not touch the archive.');
 
-  const relaunches = [];
-  const { relaunch } = app;
-  app.relaunch = (options) => {
-    relaunches.push(options ?? null);
-    fs.writeFileSync(path.join(scratch, 'relaunches.json'), JSON.stringify(relaunches));
-    relaunch.call(app, { execPath: process.execPath, args: process.argv.slice(1) });
-  };
+  fs.writeFileSync(launchList(scratch), '');
   let finishSave = null;
   const { rename } = fsPromises;
   fsPromises.rename = async (...paths) => {
@@ -130,6 +128,8 @@ async function reopenedGallery() {
 if (!electron.app) runInElectron().catch((error) => { console.error(error); process.exitCode = 1; });
 else {
   setTimeout(() => { console.error('Second launch smoke test timed out.'); electron.app.exit(1); }, 60_000);
-  const gallery = fs.existsSync(path.join(scratch, 'relaunches.json')) ? reopenedGallery() : firstGallery();
+  const reopened = fs.existsSync(launchList(scratch));
+  if (reopened) fs.appendFileSync(launchList(scratch), `${JSON.stringify({ file: process.execPath, args: process.argv.slice(1) })}\n`);
+  const gallery = reopened ? reopenedGallery() : firstGallery();
   gallery.catch((error) => { console.error(error); electron.app.exit(1); });
 }

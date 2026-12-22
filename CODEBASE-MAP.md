@@ -59,9 +59,10 @@ Package version: 4.0.0 | Latest changelog release: 4.0.0
 │                                                                              │
 │  archive-store.cjs / gallery-transfer.cjs                                    │
 │    - Recover corrupt archives and atomically replace galleries.json. Leave   │
-│      out only damaged entries, after copying the original file. Give every   │
-│      collection a name and every record an ID of its own.                    │
+│      out only damaged entries and values, after copying the original file.   │
+│      Give every collection a name and every record an ID of its own.         │
 │    - Import, export, and duplicate galleries and character portrait files.   │
+│      An import leaves out the same damaged values.                           │
 │    - Preserve sortMode, nameColor, titleColor, titleGlowColor; dock settings │
 │      are application preferences and are excluded from collection exports.   │
 │                                                                              │

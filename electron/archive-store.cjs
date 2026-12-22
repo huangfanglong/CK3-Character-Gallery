@@ -41,36 +41,59 @@ function validArchive(galleries) {
 /* The gallery shows these fields, sorts by them and searches in them. An object in place of
    text or a number stops the page, and the next save would drop anything in place of a list. */
 const isPlain = (value) => typeof value !== 'object';
-const FIELD_RULES = { title: isPlain, note: isPlain, created: isPlain, modified: isPlain, tags: Array.isArray, images: Array.isArray };
+const FIELD_RULES = { title: isPlain, note: isPlain, created: isPlain, modified: isPlain, coverIndex: isPlain, tags: Array.isArray, images: Array.isArray };
+const isTag = (tag) => tag !== null && isPlain(tag);
+const isPortrait = (image) => typeof image === 'string' && Boolean(image);
 
-/* One malformed entry must not hide every other character. Keep the usable collections,
-   records and fields, and count what was left out so the caller can preserve the original. */
+/* One bad value must not cost the whole record. The archive and an exported collection are
+   both files that other programs can change. */
+function usableCharacter(source) {
+  const character = { ...source };
+  let damaged = false;
+  for (const [field, valid] of Object.entries(FIELD_RULES)) {
+    const value = character[field];
+    if (value === undefined || value === null || valid(value)) continue;
+    delete character[field];
+    damaged = true;
+  }
+  const { tags, images } = character;
+  if (tags) {
+    character.tags = tags.filter(isTag).map(String);
+    damaged ||= character.tags.length < tags.length;
+  }
+  if (images && !images.every(isPortrait)) {
+    character.images = images.filter(isPortrait);
+    /* The cover is a position in this list, so it moves up together with its portrait. */
+    const cover = Number(character.coverIndex);
+    character.coverIndex = images.filter((image, index) => index < cover && isPortrait(image)).length;
+    damaged = true;
+  }
+  return { character, damaged };
+}
+
+/* One malformed entry must not hide every other character. Keep the usable collections and
+   records. Count the lost entries and the incomplete characters, so that the caller can
+   preserve the original and say what happened. */
 function usableArchive(parsed) {
   if (!Array.isArray(parsed)) return null;
   /* Nothing is lost in an empty list, but the first character needs a collection. */
-  if (!parsed.length) return { galleries: defaultGalleries(), damaged: 0 };
-  let damaged = 0;
+  if (!parsed.length) return { galleries: defaultGalleries(), lost: 0, incomplete: 0 };
+  let lost = 0;
+  let incomplete = 0;
   const keep = (entries, valid) => {
     const usable = entries.filter(valid);
-    damaged += entries.length - usable.length;
-    return usable;
-  };
-  const usableCharacter = (character) => {
-    const usable = { ...character };
-    for (const [field, valid] of Object.entries(FIELD_RULES)) {
-      const value = usable[field];
-      if (value === undefined || value === null || valid(value)) continue;
-      delete usable[field];
-      damaged += 1;
-    }
-    if (usable.tags) usable.tags = keep(usable.tags, (tag) => tag !== null && isPlain(tag)).map(String);
+    lost += entries.length - usable.length;
     return usable;
   };
   const galleries = keep(parsed, validCollection).map((gallery) => ({
     ...gallery,
-    characters: keep(gallery.characters, validCharacter).map(usableCharacter),
+    characters: keep(gallery.characters, validCharacter).map((entry) => {
+      const { character, damaged } = usableCharacter(entry);
+      if (damaged) incomplete += 1;
+      return character;
+    }),
   }));
-  return damaged && !galleries.length ? null : { galleries, damaged };
+  return galleries.length ? { galleries, lost, incomplete } : null;
 }
 
 /* The app finds a record by its ID, so two sharing one would be edited and deleted together.
@@ -150,13 +173,17 @@ async function ensureArchive(directory, options = {}) {
 
   const records = separateRecords(archive.galleries);
   const { galleries, capped, renamed } = usableGalleryNames(records.galleries);
+  const { lost, incomplete } = archive;
+  const damaged = Boolean(lost || incomplete);
   const warnings = [];
-  if (archive.damaged) {
-    /* The next save would drop the damaged entries, so copy the original first. A failed
-       copy must stop here instead of reaching that save without a recovery file. */
+  if (damaged) {
+    /* The next save would drop what is damaged, so copy the original first. A failed copy
+       must stop here instead of reaching that save without a recovery file. */
     await fs.copyFile(file, recoveryFile);
     await writeArchiveFile(file, galleries);
-    warnings.push(`${archive.damaged} damaged ${archive.damaged === 1 ? 'entry' : 'entries'} could not be loaded. A recovery copy of the original archive was saved as ${path.basename(recoveryFile)}.`);
+    if (lost) warnings.push(`${lost} damaged ${lost === 1 ? 'entry' : 'entries'} could not be loaded.`);
+    if (incomplete) warnings.push(incomplete === 1 ? '1 character was loaded without its damaged values.' : `${incomplete} characters were loaded without their damaged values.`);
+    warnings.push(`A recovery copy of the original archive was saved as ${path.basename(recoveryFile)}.`);
   } else if (records.separated || renamed) {
     /* Favorites and the dock remember IDs and names, so they must stay the same from now on.
        Nothing is left out here. A file that cannot be written now must not block the start. */
@@ -170,7 +197,7 @@ async function ensureArchive(directory, options = {}) {
     file,
     galleries,
     warning: warnings.join(' ') || null,
-    recoveryFile: archive.damaged ? recoveryFile : null,
+    recoveryFile: damaged ? recoveryFile : null,
   };
 }
 
@@ -182,4 +209,4 @@ async function saveArchive(directory, galleries) {
   return true;
 }
 
-module.exports = { ensureArchive, saveArchive };
+module.exports = { ensureArchive, saveArchive, usableCharacter };

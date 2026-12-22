@@ -236,8 +236,7 @@ async function main() {
   checkMeasurement();
   const failures = [];
   let titleBar = false;
-  let recordedTitleBar = false;
-  const measure = async (label, handle, expectTitleBar = null) => {
+  const measure = async (label, handle, expectTitleBar) => {
     gameWindow = handle;
     const { bounds, clientBounds } = await waitFor(`${label} in front`, () => {
       const game = monitor.refresh();
@@ -251,10 +250,10 @@ async function main() {
       const result = await framePortrait({ dock, gallery, archive, crop });
       const quarters = result.quarters.map(({ x, y, difference, elsewhere }) => `${x},${y} (match ${difference.toFixed(1)}, elsewhere ${elsewhere.toFixed(1)})`).join(', ');
       const withTitleBar = recordedWithTitleBar(result.video, { bounds, clientBounds });
-      recordedTitleBar = withTitleBar;
       const recorded = titleBar ? ` ${withTitleBar ? 'with' : 'without'} title bar` : '';
       console.log(`${label}, ${name}: window ${bounds.width}x${bounds.height}, picture ${clientBounds.width}x${clientBounds.height}, video ${result.video.width}x${result.video.height}${recorded}, frame ${Math.round(result.frame.size)} px; portrait off by ${result.pixels} px. Quarters: ${quarters}`);
-      if (expectTitleBar !== null && withTitleBar !== expectTitleBar) failures.push(`${label}, ${name}: recorded${recorded}, so this run did not check what it is for`);
+      /* CK3 is another program, so if it has a title bar now, the video must show that too. */
+      if (withTitleBar !== (expectTitleBar ?? titleBar)) failures.push(`${label}, ${name}: recorded${recorded}, so this run did not check what it is for`);
       if (!result.clear) failures.push(`${label}, ${name}: the picture is too plain to compare`);
       else if (result.pixels > result.limit) failures.push(`${label}, ${name}: ${result.pixels} px`);
     }
@@ -279,7 +278,7 @@ async function main() {
   }
   assert.deepEqual(failures, [], 'A saved portrait is not the part of the game that was framed.');
   if (!RUNNING_CK3) console.log('Dock framing check passed: windows with a title bar, recorded with it and without it.');
-  else if (titleBar) console.log(`Dock framing check passed: CK3 in a window, recorded ${recordedTitleBar ? 'with' : 'without'} its title bar.`);
+  else if (titleBar) console.log('Dock framing check passed: CK3 in a window, recorded with its title bar.');
   else console.log('Dock framing check passed for CK3 without a title bar. Switch CK3 to windowed mode to check that case too.');
 }
 

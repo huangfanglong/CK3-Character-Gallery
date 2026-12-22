@@ -43,7 +43,7 @@ async function main() {
     await fs.writeFile(archiveFile, damagedText);
     const salvaged = await ensureArchive(root, { now: () => 123459 });
     assert.deepEqual(salvaged.galleries, usable, 'Damaged entries must not hide the intact ones.');
-    assert.match(salvaged.warning, /^5 damaged entries could not be loaded\..*galleries\.json\.corrupt-123459\.$/);
+    assert.equal(salvaged.warning, '5 damaged entries could not be loaded. A recovery copy of the original archive was saved as galleries.json.corrupt-123459.');
     assert.equal(salvaged.recoveryFile, `${archiveFile}.corrupt-123459`);
     assert.equal(await fs.readFile(salvaged.recoveryFile, 'utf8'), damagedText, 'The recovery copy is the untouched original.');
     assert.deepEqual(JSON.parse(await fs.readFile(archiveFile, 'utf8')), usable);
@@ -55,9 +55,9 @@ async function main() {
     await assert.rejects(ensureArchive(root, { now: () => 123461 }));
     assert.equal(await fs.readFile(archiveFile, 'utf8'), damagedText, 'Damaged entries are never dropped without a recovery copy.');
 
-    await fs.writeFile(archiveFile, JSON.stringify([{ name: 'L'.repeat(121), characters: [intact, { id: 'nameless' }] }]));
+    await fs.writeFile(archiveFile, JSON.stringify([{ name: 'L'.repeat(121), characters: [intact, { id: 'nameless' }, { id: 'odd', name: 'Odd title', title: {} }] }]));
     const both = await ensureArchive(root, { now: () => 123462 });
-    assert.match(both.warning, /^1 damaged entry could not be loaded\. .* Collection names longer than 120 characters were shortened on load\.$/);
+    assert.equal(both.warning, '1 damaged entry could not be loaded. 1 character was loaded without its damaged values. A recovery copy of the original archive was saved as galleries.json.corrupt-123462. Collection names longer than 120 characters were shortened on load.');
     assert.equal(both.galleries[0].name.length, 120);
 
     /* Copying an entry by hand leaves two records with one ID, and deleting one removed both. */
@@ -98,16 +98,17 @@ async function main() {
     assert.deepEqual([empty.galleries, empty.warning], [[{ name: 'Default', characters: [] }], null], 'The first character needs a collection.');
 
     const noText = { toString: 'no function' };
-    const harmless = { id: 'harmless', name: 'Harmless', title: 1066, note: null, created: 'once', modified: true, images: [null] };
+    const harmless = { id: 'harmless', name: 'Harmless', title: 1066, note: null, created: 'once', modified: true, coverIndex: '1', images: ['a.png', 'b.png'] };
     const oddText = JSON.stringify([{ name: 'Court', characters: [
-      { id: 'objects', name: 'Objects', dna: 'kept', title: noText, note: noText, created: noText, modified: [], tags: 'king', images: 'portrait.png' },
+      { id: 'objects', name: 'Objects', dna: 'kept', title: noText, note: noText, created: noText, modified: [], coverIndex: noText, tags: 'king', images: 'portrait.png' },
       { id: 'tags', name: 'Tags', tags: ['king', 1066, null, noText] },
+      { id: 'portraits', name: 'Portraits', images: [null, 'a.png', 5, '', 'b.png', noText], coverIndex: 4 },
       harmless,
     ] }]);
     await fs.writeFile(archiveFile, oddText);
     const odd = await ensureArchive(root, { now: () => 123463 });
-    assert.deepEqual(odd.galleries, [{ name: 'Court', characters: [{ id: 'objects', name: 'Objects', dna: 'kept' }, { id: 'tags', name: 'Tags', tags: ['king', '1066'] }, harmless] }], 'A value the gallery cannot show must not cost the record, and one it can show stays.');
-    assert.match(odd.warning, /^8 damaged entries could not be loaded\./);
+    assert.deepEqual(odd.galleries, [{ name: 'Court', characters: [{ id: 'objects', name: 'Objects', dna: 'kept' }, { id: 'tags', name: 'Tags', tags: ['king', '1066'] }, { id: 'portraits', name: 'Portraits', images: ['a.png', 'b.png'], coverIndex: 1 }, harmless] }], 'A value the gallery cannot show must not cost the record, and one it can show stays. The cover is still the same portrait.');
+    assert.equal(odd.warning, '3 characters were loaded without their damaged values. A recovery copy of the original archive was saved as galleries.json.corrupt-123463.', 'Every character was loaded, so no entry is lost.');
     assert.equal(await fs.readFile(odd.recoveryFile, 'utf8'), oddText);
 
     await saveArchive(root, [{ name: 'Saved', characters: [] }]);
