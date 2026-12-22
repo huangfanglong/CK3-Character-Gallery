@@ -981,8 +981,9 @@ const REORDERABLE_LISTS = [
     itemSelector: '.character-card',
     /* Every visible record has a slot, but only the loaded batches are real cards. */
     slotSelector: '.character-card, .card-placeholder',
-    /* A full last row has no free place left, so the space below it means the end as well. */
-    belowSelector: '.main-content',
+    /* A full last row has no free place left, so the empty space below it means the end as well.
+       The dock and the comparison bar lie over that space and take no cards. */
+    belowSelector: '.main-content, .archive-footer, .archive-footer *',
     key: (item) => item.dataset.characterId,
     keys: () => visibleCharacters().map((character) => character.id),
     shownKeys: (keys) => [...keys],
@@ -1066,7 +1067,7 @@ function overReorderList(event) {
   if (!reorderSession || !(event.target instanceof Element)) return false;
   const { config, container } = reorderSession;
   if (event.target.closest(config.containerSelector) === container) return true;
-  return Boolean(config.belowSelector && event.target.closest(config.belowSelector)?.contains(container))
+  return Boolean(config.belowSelector && event.target.matches(config.belowSelector))
     && event.clientY > container.getBoundingClientRect().bottom;
 }
 
@@ -1160,9 +1161,17 @@ function installReorderDelegation() {
 }
 
 async function saveCollectionOrder(orderedNames) {
-  const galleriesByName = new Map(state.galleries.map((gallery) => [gallery.name, gallery]));
-  if (orderedNames.length !== state.galleries.length || orderedNames.some((name) => !galleriesByName.has(name))) return;
-  state.galleries = orderedNames.map((name) => galleriesByName.get(name));
+  /* Every collection moves exactly once. A plain lookup by name would save one of two equal
+     names twice and lose the other. */
+  const waiting = [...state.galleries];
+  const ordered = [];
+  for (const name of orderedNames) {
+    const index = waiting.findIndex((gallery) => gallery.name === name);
+    if (index < 0) return;
+    ordered.push(...waiting.splice(index, 1));
+  }
+  if (waiting.length) return;
+  state.galleries = ordered;
   render();
   if (await saveLibrary()) {
     focusWithoutScroll(document.querySelector(`[data-gallery="${CSS.escape(state.activeGallery)}"]`));

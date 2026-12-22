@@ -84,6 +84,8 @@ async function duplicateActiveGallery() {
   const duplicateName = uniqueCollectionName(`${gallery.name} Copy`);
   try {
     const duplicate = await desktop.duplicateGallery(gallery, duplicateName);
+    /* Another collection can have taken the name while the portraits were copied. */
+    duplicate.name = uniqueCollectionName(duplicate.name);
     const sourceIndex = state.galleries.indexOf(gallery);
     state.galleries.splice(sourceIndex + 1, 0, duplicate);
     state.activeGallery = duplicate.name;
@@ -110,13 +112,16 @@ async function copyDna() {
   catch { showToast('DNA could not be copied to the clipboard.', 'info'); }
 }
 
+/* Without its archive, the gallery is empty or a sample, while the file on disk is not. */
+function archiveIsOpen(action) {
+  if (state.libraryReady) return true;
+  showToast(`Nothing was ${action}, because your archive is not open. Choose Try again in the gallery first.`, 'info');
+  return false;
+}
+
 async function saveLibrary() {
   if (!desktop) return true;
-  /* Without its archive, the gallery is empty or a sample, while the file on disk is not. */
-  if (!state.libraryReady) {
-    showToast('Nothing was saved, because your archive is not open. Choose Try again in the gallery first.', 'info');
-    return false;
-  }
+  if (!archiveIsOpen('saved')) return false;
   if (state.preview) return true;
   const galleries = state.galleries.map((gallery) => ({
     ...gallery,
@@ -161,6 +166,7 @@ async function exportCollection() {
 
 async function importCollection() {
   if (!desktop) return showToast('Import is only available in the desktop app.', 'info');
+  if (!archiveIsOpen('imported')) return;
   let selection;
   try { selection = await desktop.chooseGallery(); }
   catch (error) { showToast(readableError(error, 'The selected folder could not be read.'), 'info'); return; }

@@ -312,17 +312,26 @@ async function handleModalAction(name) {
     if (nameValue.length > MAX_COLLECTION_NAME_LENGTH) { showToast(`Collection names cannot exceed ${MAX_COLLECTION_NAME_LENGTH} characters.`, 'info'); input.focus(); input.select(); return; }
     const destinations = state.preview ? localPreviewGalleries() : state.galleries;
     if (destinations.some((gallery) => gallery.name.toLowerCase() === nameValue.toLowerCase())) { showToast('A collection with that name already exists. Choose a different name to import it as a separate collection.', 'info'); return input.focus(); }
+    /* Copying the portraits takes a moment. A second click must not import the folder again. */
+    const folder = state.importFolder;
+    state.importFolder = null;
     try {
-      const imported = await desktop.importGallery(state.importFolder, nameValue);
+      const imported = await desktop.importGallery(folder, nameValue);
       const previewSnapshot = leavePreviewLibrary();
-      state.galleries.push(imported); state.activeGallery = imported.name; state.allGalleries = false; resetSelection(); clearFilters(false); state.filterPanelOpen = false; state.sort = gallerySortMode(imported); state.modal = null; state.importFolder = null; cancelBatchSelection(false); render();
+      /* Another collection can have taken the name in the meantime. */
+      imported.name = uniqueCollectionName(imported.name);
+      state.galleries.push(imported); state.activeGallery = imported.name; state.allGalleries = false; resetSelection(); clearFilters(false); state.filterPanelOpen = false; state.sort = gallerySortMode(imported); state.modal = null; cancelBatchSelection(false); render();
       if (await saveLibrary()) showToast('Collection imported into the archive.', 'success');
       else if (previewSnapshot) {
         state.galleries = state.galleries.filter((gallery) => gallery !== imported);
         restorePreviewLibrary(previewSnapshot);
         render();
+        await cleanupUnusedPortraits(imported.characters.flatMap((character) => character.images));
       }
-    } catch (error) { showToast(readableError(error, 'The collection could not be imported.'), 'info'); }
+    } catch (error) {
+      state.importFolder ??= folder;
+      showToast(readableError(error, 'The collection could not be imported.'), 'info');
+    }
   }
   if (name === 'save-dna') {
     const character = getActiveCharacter(); const input = document.querySelector('#dna-input'); if (character && input) { character.dna = input.value; character.modified = Date.now(); state.dnaHistory = null; state.focusDnaSave = false; state.modal = null; render(); if (await saveLibrary()) showToast('DNA saved to the archive.', 'success'); }

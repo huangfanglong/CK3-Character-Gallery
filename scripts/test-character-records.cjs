@@ -154,5 +154,60 @@ vm.runInContext(fs.readFileSync(require.resolve('../renderer/character-records.j
   unloaded.state.preview = false;
   assert.equal(await unloaded.saveLibrary(), true);
   assert.equal(unloaded.desktop.saves, 1);
-  console.log('Character record tests passed: shared creation, preview safety, rollback, guarded undo, deferred duplication isolation, and no save after a failed start.');
+
+  /* Copying portraits takes time, in which the user can click again or go on working. */
+  const importing = vm.createContext({
+    MAX_COLLECTION_NAME_LENGTH: 120,
+    state: { preview: false, libraryReady: true, galleries: [{ name: 'Court', characters: [] }], activeGallery: 'Court', importFolder: 'folder' },
+    document: { querySelector: () => ({ value: 'Guests', focus() {} }) },
+    copies: [], deleted: [], folderDialogs: 0, saveResult: true,
+    render() {}, resetSelection() {}, clearFilters() {}, cancelBatchSelection() {}, syncGameDockLibrary() {}, gallerySortMode: () => 'recent',
+    showToast: (message) => messages.push(message), readableError: (error) => error.message,
+  });
+  const copy = (name) => new Promise((resolve, reject) => importing.copies.push({ reject, finish: () => resolve({ name, characters: [{ id: 'guest', name: 'Guest', images: ['0.png', '1.png'] }] }) }));
+  importing.desktop = {
+    importGallery: (_folder, name) => copy(name), duplicateGallery: (_gallery, name) => copy(name),
+    chooseGallery: async () => { importing.folderDialogs += 1; return null; },
+    save: async () => importing.saveResult, deleteImage: async (file) => importing.deleted.push(file),
+  };
+  importing.getGallery = () => importing.state.galleries.find((gallery) => gallery.name === importing.state.activeGallery);
+  for (const file of ['modals', 'persistence']) vm.runInContext(fs.readFileSync(require.resolve(`../renderer/${file}.js`), 'utf8'), importing);
+  vm.runInContext(stateSource.slice(stateSource.indexOf('function localPreviewGalleries()'), stateSource.indexOf('function hasMaximumPortraits')), importing);
+  const collectionNames = () => importing.state.galleries.map((gallery) => gallery.name).join(', ');
+  const finishCopies = (actions) => { importing.copies.splice(0).forEach((running) => running.finish()); return Promise.all(actions); };
+
+  const clicks = [importing.handleModalAction('create-import'), importing.handleModalAction('create-import')];
+  assert.equal(importing.copies.length, 1, 'A double click imports a folder once.');
+  importing.state.galleries.push({ name: 'Guests', characters: [] });
+  await finishCopies(clicks);
+  assert.equal(collectionNames(), 'Court, Guests, Guests (2)', 'A name taken during the import is not used twice.');
+  assert.equal(importing.state.activeGallery, 'Guests (2)');
+
+  importing.state.galleries = [{ name: 'Court', characters: [] }];
+  importing.state.activeGallery = 'Court';
+  await finishCopies([importing.duplicateActiveGallery(), importing.duplicateActiveGallery()]);
+  assert.equal(collectionNames(), 'Court, Court Copy (2), Court Copy', 'Two copies made at once get two names.');
+
+  importing.state.importFolder = 'folder';
+  const failing = importing.handleModalAction('create-import');
+  importing.copies.pop().reject(new Error('A portrait is missing.'));
+  await failing;
+  assert.equal(importing.state.importFolder, 'folder', 'A failed import can be tried again from its open dialog.');
+
+  importing.saveResult = false;
+  importing.state.galleries = [];
+  importing.state.preview = true;
+  importing.state.previewArchive = [{ name: 'Default', characters: [] }];
+  await finishCopies([importing.handleModalAction('create-import')]);
+  assert.equal(importing.state.preview, true);
+  assert.deepEqual(importing.deleted, ['0.png', '1.png'], 'An import that is undone takes its portrait files along.');
+
+  importing.state.libraryReady = false;
+  await importing.importCollection();
+  assert.equal(importing.folderDialogs, 0, 'Without its archive, the gallery does not even ask for a folder.');
+  assert.match(messages.at(-1), /^Nothing was imported/);
+  importing.state.libraryReady = true;
+  await importing.importCollection();
+  assert.equal(importing.folderDialogs, 1);
+  console.log('Character record tests passed: shared creation, preview safety, rollback, guarded undo, deferred duplication isolation, single imports, and no save after a failed start.');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

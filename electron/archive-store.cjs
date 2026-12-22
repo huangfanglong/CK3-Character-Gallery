@@ -38,60 +38,84 @@ function validArchive(galleries) {
     && galleries.every((gallery) => validCollection(gallery) && gallery.characters.every(validCharacter));
 }
 
-/* One malformed entry must not hide every other character. Keep the usable collections
-   and records, and count what was left out so the caller can preserve the original. */
+/* The gallery shows these fields, sorts by them and searches in them. An object in place of
+   text or a number stops the page, and the next save would drop anything in place of a list. */
+const isPlain = (value) => typeof value !== 'object';
+const FIELD_RULES = { title: isPlain, note: isPlain, created: isPlain, modified: isPlain, tags: Array.isArray, images: Array.isArray };
+
+/* One malformed entry must not hide every other character. Keep the usable collections,
+   records and fields, and count what was left out so the caller can preserve the original. */
 function usableArchive(parsed) {
   if (!Array.isArray(parsed)) return null;
+  /* Nothing is lost in an empty list, but the first character needs a collection. */
+  if (!parsed.length) return { galleries: defaultGalleries(), damaged: 0 };
   let damaged = 0;
   const keep = (entries, valid) => {
     const usable = entries.filter(valid);
     damaged += entries.length - usable.length;
     return usable;
   };
-  const galleries = keep(parsed, validCollection).map((gallery) => {
-    const characters = keep(gallery.characters, validCharacter);
-    return characters.length === gallery.characters.length ? gallery : { ...gallery, characters };
-  });
+  const usableCharacter = (character) => {
+    const usable = { ...character };
+    for (const [field, valid] of Object.entries(FIELD_RULES)) {
+      const value = usable[field];
+      if (value === undefined || value === null || valid(value)) continue;
+      delete usable[field];
+      damaged += 1;
+    }
+    if (usable.tags) usable.tags = keep(usable.tags, (tag) => tag !== null && isPlain(tag)).map(String);
+    return usable;
+  };
+  const galleries = keep(parsed, validCollection).map((gallery) => ({
+    ...gallery,
+    characters: keep(gallery.characters, validCharacter).map(usableCharacter),
+  }));
   return damaged && !galleries.length ? null : { galleries, damaged };
 }
 
-/* The app finds a record by its ID, so two sharing one, as after copying an entry by hand,
-   would be edited and deleted together. */
+/* The app finds a record by its ID, so two sharing one would be edited and deleted together.
+   The import of version 1 kept IDs, and copying an entry by hand does the same. */
 function separateRecords(galleries) {
   const used = new Set();
-  return galleries.map((gallery) => ({
+  let separated = false;
+  const unique = galleries.map((gallery) => ({
     ...gallery,
     characters: gallery.characters.map((character) => {
-      const unique = used.has(character.id) ? { ...character, id: crypto.randomUUID() } : character;
-      used.add(unique.id);
-      return unique;
+      const id = used.has(character.id) ? crypto.randomUUID() : character.id;
+      used.add(id);
+      if (id === character.id) return character;
+      separated = true;
+      return { ...character, id };
     }),
   }));
+  return { galleries: unique, separated };
 }
 
-/* Every other surface enforces the shared collection-name limit; a legacy or
-   hand-edited archive must not smuggle in names the dock and commands reject.
-   Shorten them on load instead of quarantining an otherwise valid archive. */
-function capGalleryNames(galleries) {
-  let capped = false;
+/* Every other surface enforces the shared collection-name limit and finds a collection by
+   its name. A legacy or hand-edited archive must not smuggle in names the dock and commands
+   reject, or equal ones, of which only the first could be opened. Change them on load instead
+   of quarantining an otherwise valid archive. */
+function usableGalleryNames(galleries) {
+  const shortened = galleries.map((gallery) => gallery.name.slice(0, MAX_COLLECTION_NAME_LENGTH));
+  const taken = new Set(shortened.map((name) => name.toLowerCase()));
   const used = new Set();
-  const normalized = galleries.map((gallery) => {
-    if (gallery.name.length <= MAX_COLLECTION_NAME_LENGTH && !capped) {
-      used.add(gallery.name.toLowerCase());
-      return gallery;
-    }
-    const base = gallery.name.slice(0, MAX_COLLECTION_NAME_LENGTH);
+  let capped = false;
+  let renamed = '';
+  const normalized = galleries.map((gallery, index) => {
+    const base = shortened[index];
     let name = base;
-    let suffix = 2;
-    while (used.has(name.toLowerCase())) {
-      const suffixText = ` (${suffix++})`;
+    /* A new name must not take one that a later collection already has. */
+    for (let suffix = 2; used.has(name) || (name !== base && taken.has(name.toLowerCase())); suffix += 1) {
+      const suffixText = ` (${suffix})`;
       name = `${base.slice(0, MAX_COLLECTION_NAME_LENGTH - suffixText.length)}${suffixText}`;
     }
-    capped ||= name !== gallery.name;
-    used.add(name.toLowerCase());
+    used.add(name);
+    taken.add(name.toLowerCase());
+    if (gallery.name.length > MAX_COLLECTION_NAME_LENGTH) capped = true;
+    else if (name !== gallery.name) renamed ||= name;
     return name === gallery.name ? gallery : { ...gallery, name };
   });
-  return { galleries: normalized, capped };
+  return { galleries: normalized, capped, renamed };
 }
 
 async function ensureArchive(directory, options = {}) {
@@ -124,7 +148,8 @@ async function ensureArchive(directory, options = {}) {
     };
   }
 
-  const { galleries, capped } = capGalleryNames(separateRecords(archive.galleries));
+  const records = separateRecords(archive.galleries);
+  const { galleries, capped, renamed } = usableGalleryNames(records.galleries);
   const warnings = [];
   if (archive.damaged) {
     /* The next save would drop the damaged entries, so copy the original first. A failed
@@ -132,8 +157,14 @@ async function ensureArchive(directory, options = {}) {
     await fs.copyFile(file, recoveryFile);
     await writeArchiveFile(file, galleries);
     warnings.push(`${archive.damaged} damaged ${archive.damaged === 1 ? 'entry' : 'entries'} could not be loaded. A recovery copy of the original archive was saved as ${path.basename(recoveryFile)}.`);
+  } else if (records.separated || renamed) {
+    /* Favorites and the dock remember IDs and names, so they must stay the same from now on.
+       Nothing is left out here. A file that cannot be written now must not block the start. */
+    try { await writeArchiveFile(file, galleries); }
+    catch (error) { console.error('The repaired archive could not be saved yet:', error); }
   }
   if (capped) warnings.push(`Collection names longer than ${MAX_COLLECTION_NAME_LENGTH} characters were shortened on load.`);
+  if (renamed) warnings.push(`Some collections had the same name and were renamed, for example to "${renamed}".`);
   return {
     directory,
     file,
