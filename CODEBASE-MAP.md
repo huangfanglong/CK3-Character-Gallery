@@ -321,6 +321,8 @@ Package version: 4.0.0 | Latest changelog release: 4.0.0
 │  View -> CK3 game dock enables a separate dock window; the setting is saved  │
 │  in ui-settings.json. WindowsGameMonitor shows a 6 px strip at the top of    │
 │  the foreground CK3 window; hovering unfolds the controls.                   │
+│  If that file is in use at the start, the dock runs with the defaults and    │
+│  never saves over it. The next request for the settings reads it again.      │
 │                                                                              │
 │  Visible compact dock -> 400 ms clipboard eligibility checks -> Quick add    │
 │    revalidates on click -> editable draft; Cancel saves no archive record.   │
@@ -453,7 +455,8 @@ Package version: 4.0.0 | Latest changelog release: 4.0.0
 │                                                                              │
 │  Startup / Try again -> openLibrary() -> library:load -> draw -> ready.      │
 │    Until then the gallery says why and never saves. It would replace an      │
-│    archive it has not shown.                                                 │
+│    archive it has not shown. Nothing else reads the archive at startup, so   │
+│    one that is in use cannot end the app before its window opens.            │
 │                                                                              │
 │  Second launch -> lock refused -> ends; the open gallery comes forward.      │
 │    While that one is closing, it opens again after its last save. Portable   │

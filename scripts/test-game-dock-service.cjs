@@ -39,6 +39,7 @@ function fixture(options = {}) {
     createId: (() => { let index = 0; return () => `draft-${++index}`; })(),
     ...(Object.hasOwn(options, 'preferences') ? { preferences: options.preferences } : { preferences: { enabled: true, position: 'center', collection: 'Court' } }),
     preferencesPath: options.preferencesPath || '',
+    logger: options.logger,
     rendererCommandTimeoutMs: options.rendererCommandTimeoutMs,
     prewarmCapture: options.prewarmCapture,
   });
@@ -185,6 +186,56 @@ function fixture(options = {}) {
   } finally {
     stored.service.destroy();
     fs.rmSync(preferencesDirectory, { recursive: true, force: true });
+  }
+
+  /* Another program can hold the settings while the app starts. A folder of the same name
+     makes that read fail for real. */
+  const heldDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'ck3-dock-held-'));
+  const heldPath = path.join(heldDirectory, 'ui-settings.json');
+  const readHeld = () => JSON.parse(fs.readFileSync(heldPath, 'utf8'));
+  const logger = { error() {} };
+  const held = fixture({ preferencesPath: heldPath, preferences: undefined, logger });
+  const chosen = { enabled: false, position: 'right', collection: 'Deleted', liveLink: { decision: 'enabled', enabled: true } };
+  const told = [];
+  held.contents.send = (channel, value) => { if (channel === 'game-dock:preferences') told.push(value); };
+  held.service.liveBridge = { enabled: false, async setEnabled(value) { this.enabled = value; }, async close() {} };
+  const dock = new GameDock({
+    monitor: { state: null, on() {}, removeListener() {}, start: () => true, stop() {}, destroy() {} },
+    screen: {}, cursorGuard: { active: false, release() {}, stop() {}, destroy() {} }, logger,
+    onPreferencesChange: (preferences) => held.service.preferencesChanged(preferences),
+  });
+  held.service.dock = dock;
+  try {
+    fs.mkdirSync(heldPath);
+    await held.service.start();
+    assert.equal(dock.started, true, 'The dock starts with the defaults while its settings are in use.');
+    fs.rmdirSync(heldPath);
+    fs.writeFileSync(heldPath, JSON.stringify(chosen));
+    held.service.syncLibrary([{ name: 'First' }, { name: 'Court' }]);
+    await assert.rejects(held.service.savePreferences(), /another program is using your dock settings/);
+    assert.deepEqual(readHeld(), chosen, 'Settings that were never read must not be saved over.');
+
+    const taken = await held.service.loadPreferences();
+    assert.deepEqual(taken, { ...chosen, collection: 'First' }, 'The next request reads them. A deleted destination falls back as usual.');
+    assert.deepEqual([dock.started, dock.preferences.enabled, dock.state.position, dock.state.collection], [false, false, 'right', 'First'], 'The running dock takes them over.');
+    assert.deepEqual(told.at(-1), taken, 'The gallery shows the same settings.');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual([held.service.liveBridge.enabled, dock.state.liveEnabled], [true, true], 'Live Game Link starts if the user had it on.');
+    await held.service.preferencesSaveQueue;
+    assert.deepEqual(readHeld(), taken, 'Changes are saved again.');
+
+    for (const unusable of ['{ "enabled": ', 'null', '']) {
+      if (unusable) fs.writeFileSync(heldPath, unusable);
+      else fs.rmSync(heldPath);
+      const replacing = fixture({ preferencesPath: heldPath, preferences: undefined, logger });
+      await replacing.service.loadPreferences();
+      await replacing.service.savePreferences();
+      assert.equal(readHeld().enabled, true, 'Damaged or missing settings hold nothing to protect.');
+      replacing.service.destroy();
+    }
+  } finally {
+    held.service.destroy();
+    fs.rmSync(heldDirectory, { recursive: true, force: true });
   }
   const stalled = fixture({ autoRespond: false });
   stalled.setClipboard(validDna);
@@ -351,5 +402,5 @@ function fixture(options = {}) {
   blocked.service.destroy();
   valid.service.destroy();
   fast.service.destroy();
-  console.log('Game dock service tests passed: clipboard scoping, forwarding, preferences, focus-independent cancellation, saved-character capture cancel, bounded requests, stale-result rejection, renamed destinations, and cleanup.');
+  console.log('Game dock service tests passed: clipboard scoping, forwarding, preferences, settings in use at the start, focus-independent cancellation, saved-character capture cancel, bounded requests, stale-result rejection, renamed destinations, and cleanup.');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

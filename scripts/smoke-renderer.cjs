@@ -11,7 +11,10 @@ const electron = require('electron');
 const debuggingPort = 10000 + Math.floor(Math.random() * 50000);
 const smokeDataDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'ck3-renderer-smoke-'));
 const smokeProfileDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'ck3-renderer-profile-'));
-fs.writeFileSync(path.join(smokeDataDirectory, 'galleries.json'), '{ "broken": ');
+/* Another program can hold the archive while the app starts. A folder of the same name makes
+   that read fail for real. */
+const archiveFile = path.join(smokeDataDirectory, 'galleries.json');
+fs.mkdirSync(archiveFile);
 const electronEnvironment = { ...process.env, CK3_GALLERY_TEST_DATA_DIRECTORY: smokeDataDirectory };
 delete electronEnvironment.ELECTRON_RUN_AS_NODE;
 /* A profile of its own, so a gallery that is already open does not answer instead. */
@@ -136,18 +139,32 @@ async function main() {
       }
     }
   };
+  const describeLibrary = "({ready:state.libraryReady,heading:document.querySelector('.empty-results h2')?.textContent||'',retry:Boolean(document.querySelector('.empty-results [data-action=open-library]')),sample:Boolean(document.querySelector('.preview-banner'))||state.galleries.some(gallery=>gallery.name===window.demoLibrary.name),cards:document.querySelectorAll('.character-card').length,dockSyncs:window.__smokeDockSyncs})";
+  const mustBeClosed = (library, reason) => {
+    if (library.ready || !library.heading.includes('could not be opened') || !library.retry || library.sample || library.cards) throw new Error(`${reason} did not end in a clear message (${JSON.stringify(library)}).`);
+  };
+  /* Waits as long as a slow computer needs. If the app does not get there, the next check says why. */
+  const until = async (condition) => {
+    const deadline = Date.now() + 15_000;
+    while (!await evaluate(`Boolean(${condition})`).catch(() => false) && Date.now() < deadline) await delay(25);
+  };
   const foregroundPage = () => command('Page.bringToFront');
   await foregroundPage();
   await command('Emulation.setFocusEmulationEnabled', { enabled: true });
   await command('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
-  await delay(1000);
+  await until('state.libraryError || state.libraryReady');
+  mustBeClosed(JSON.parse(await evaluate(`JSON.stringify(${describeLibrary})`)), 'An archive in use at the start');
+  fs.rmdirSync(archiveFile);
+  fs.writeFileSync(archiveFile, '{ "broken": ');
+  await evaluate("document.querySelector('[data-action=open-library]').click()");
+  await until("document.querySelector('.live-link-consent')");
   const firstLaunchConsent = JSON.parse(await evaluate("JSON.stringify({dialog:Boolean(document.querySelector('.live-link-consent[role=dialog]')),pending:state.liveLinkConsentPending,decision:state.gameDockPreferences.liveLink.decision,enabled:state.gameDockPreferences.liveLink.enabled,focus:document.activeElement?.dataset.action,title:document.querySelector('#live-link-title')?.textContent,permissions:document.querySelector('.live-link-permissions')?.textContent})"));
-  if (!/once a second.*reads the game’s memory/.test(firstLaunchConsent.permissions) || !/Writes only when you choose Apply or Undo/.test(firstLaunchConsent.permissions)) throw new Error(`The consent dialog does not say how CK3 is accessed (${firstLaunchConsent.permissions}).`);
   if (!firstLaunchConsent.dialog || !firstLaunchConsent.pending || firstLaunchConsent.decision !== 'undecided' || firstLaunchConsent.enabled || firstLaunchConsent.focus !== 'live-link-accept' || !firstLaunchConsent.title) throw new Error(`First launch did not present focused Live Game Link consent (${JSON.stringify(firstLaunchConsent)}).`);
+  if (!/once a second.*reads the game’s memory/.test(firstLaunchConsent.permissions) || !/Writes only when you choose Apply or Undo/.test(firstLaunchConsent.permissions)) throw new Error(`The consent dialog does not say how CK3 is accessed (${firstLaunchConsent.permissions}).`);
   const guardedConsent = JSON.parse(await evaluate("(()=>{document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));document.dispatchEvent(new KeyboardEvent('keydown',{key:'n',ctrlKey:true,bubbles:true,cancelable:true}));document.querySelector('[data-menu=file]').click();document.querySelector('.main-content').click();return JSON.stringify({consent:Boolean(document.querySelector('.live-link-consent')),pending:state.liveLinkConsentPending,newCharacter:Boolean(document.querySelector('#modal-name')),menu:state.activeMenu,decision:state.gameDockPreferences.liveLink.decision});})()"));
   if (!guardedConsent.consent || !guardedConsent.pending || guardedConsent.newCharacter || guardedConsent.menu || guardedConsent.decision !== 'undecided') throw new Error(`Consent was bypassed by Escape, Ctrl+N, or outside interaction (${JSON.stringify(guardedConsent)}).`);
   await evaluate("(()=>{const button=document.querySelector('[data-action=live-link-decline]');button.focus();button.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));})()");
-  for (let attempt = 0; attempt < 40 && await evaluate('state.liveLinkConsentPending'); attempt += 1) await delay(25);
+  await until('!state.liveLinkConsentPending');
   const declinedConsent = JSON.parse(await evaluate("JSON.stringify({dialog:Boolean(document.querySelector('.live-link-consent')),pending:state.liveLinkConsentPending,preferences:state.gameDockPreferences.liveLink})"));
   const persistedDecline = await evaluate("window.galleryDesktop.getGameDockPreferences().then(preferences=>preferences.liveLink)");
   if (declinedConsent.dialog || declinedConsent.pending || declinedConsent.preferences.decision !== 'declined' || declinedConsent.preferences.enabled || persistedDecline.decision !== 'declined' || persistedDecline.enabled) throw new Error(`Declining first-run consent was not remembered (${JSON.stringify({ ...declinedConsent, persistedDecline })}).`);
@@ -155,11 +172,11 @@ async function main() {
   const fileToggle = await evaluate("document.querySelector('.chrome-menu [data-action=toggle-live-link]')?.textContent.trim()");
   if (fileToggle !== 'Live Game Link: Off') throw new Error(`File menu did not expose the disabled Live Game Link setting (${fileToggle}).`);
   await evaluate("document.querySelector('.chrome-menu [data-action=toggle-live-link]').click()");
-  for (let attempt = 0; attempt < 40 && !await evaluate('state.gameDockPreferences.liveLink.enabled'); attempt += 1) await delay(25);
+  await until('state.gameDockPreferences.liveLink.enabled');
   const enabledConsent = JSON.parse(await evaluate("JSON.stringify({dialog:Boolean(document.querySelector('.live-link-consent')),pending:state.liveLinkConsentPending,preferences:state.gameDockPreferences.liveLink,label:(document.querySelector('[data-menu=file]').click(),document.querySelector('.chrome-menu [data-action=toggle-live-link]')?.textContent.trim())})"));
   if (enabledConsent.dialog || enabledConsent.pending || enabledConsent.preferences.decision !== 'enabled' || !enabledConsent.preferences.enabled || enabledConsent.label !== 'Live Game Link: On') throw new Error(`File toggle re-prompted or failed to enable Live Game Link (${JSON.stringify(enabledConsent)}).`);
   await evaluate("document.querySelector('.chrome-menu [data-action=toggle-live-link]').click()");
-  for (let attempt = 0; attempt < 40 && await evaluate('state.gameDockPreferences.liveLink.enabled'); attempt += 1) await delay(25);
+  await until('!state.gameDockPreferences.liveLink.enabled');
   const disabledAgain = JSON.parse(await evaluate("JSON.stringify({dialog:Boolean(document.querySelector('.live-link-consent')),preferences:state.gameDockPreferences.liveLink})"));
   if (disabledAgain.dialog || disabledAgain.preferences.decision !== 'enabled' || disabledAgain.preferences.enabled) throw new Error(`File toggle did not disable Live Game Link without another consent prompt (${JSON.stringify(disabledAgain)}).`);
   const templateEscapeState = JSON.parse(await evaluate(`(()=>{const previousCapture=state.captureSession;const previousModal=state.modal;state.captureSession={sources:[{id:'source" data-smoke-xss="source',name:'<img data-smoke-xss="name" src=x>',thumbnail:'x" onerror="window.__smokeTemplateXss=1'}],selectedSourceId:'',phase:'select-source',shortcut:'CommandOrControl+Alt+G',loopSearchSeconds:5,error:'',galleryName:state.activeGallery,characterId:''};renderLiveCaptureModal();const image=document.querySelector('.capture-source img');const result={onerror:image?.hasAttribute('onerror'),injected:document.querySelectorAll('[data-smoke-xss]').length,name:document.querySelector('.capture-source span')?.textContent};state.captureSession=previousCapture;state.modal=previousModal;render('modal');return JSON.stringify(result)})()`));
@@ -207,15 +224,9 @@ async function main() {
   await evaluate('state.preview=false');
   const storedFavorites = JSON.parse(await evaluate(`(()=>{const key='ck3-favorites';const original=localStorage.getItem(key);let result;try{localStorage.setItem(key,'{ malformed');const malformed=[...readStoredFavorites()];localStorage.setItem(key,JSON.stringify(['kept',17,null,false,'also-kept']));const mixed=[...readStoredFavorites()];result={malformed,mixed};}finally{if(original===null)localStorage.removeItem(key);else localStorage.setItem(key,original);}return JSON.stringify({...result,restored:localStorage.getItem(key)===original});})()`));
   if (storedFavorites.malformed.length || storedFavorites.mixed.join(',') !== 'kept,also-kept' || !storedFavorites.restored) throw new Error(`Stored favorites were not parsed defensively (${JSON.stringify(storedFavorites)}).`);
-  /* Another program can hold the archive just when the page asks for it. A folder of the same
-     name makes that read fail for real. Whatever the user does next, the archive must survive. */
-  const archiveFile = path.join(smokeDataDirectory, 'galleries.json');
+  /* The same for an archive with records. Whatever the user does next, they must survive. */
   const archiveText = fs.readFileSync(archiveFile, 'utf8');
-  const describeLibrary = "({ready:state.libraryReady,heading:document.querySelector('.empty-results h2')?.textContent||'',retry:Boolean(document.querySelector('.empty-results [data-action=open-library]')),sample:Boolean(document.querySelector('.preview-banner'))||state.galleries.some(gallery=>gallery.name===window.demoLibrary.name),cards:document.querySelectorAll('.character-card').length,dockSyncs:window.__smokeDockSyncs})";
   const openAgain = (prepare) => evaluate(`(async()=>{const original={normalizedCharacter,syncGameDockLibrary};window.__smokeDockSyncs=0;syncGameDockLibrary=()=>{window.__smokeDockSyncs+=1;};${prepare}try{state.libraryReady=false;await openLibrary();return JSON.stringify(${describeLibrary});}finally{({normalizedCharacter,syncGameDockLibrary}=original);}})()`).then(JSON.parse);
-  const mustBeClosed = (library, reason) => {
-    if (library.ready || !library.heading.includes('could not be opened') || !library.retry || library.sample || library.cards) throw new Error(`${reason} did not end in a clear message (${JSON.stringify(library)}).`);
-  };
   fs.rmSync(archiveFile);
   fs.mkdirSync(archiveFile);
   const unreadable = await openAgain('');
@@ -981,7 +992,7 @@ async function main() {
   if ((await evaluate("state.activeGallery")) !== 'Renamed Smoke Gallery') throw new Error('Collection rename did not update the active collection.');
   if ((await evaluate("document.querySelector('.archive-heading h1')?.textContent")) !== 'Renamed Smoke Gallery') throw new Error('Collection rename did not update the archive heading.');
   await evaluate("document.querySelector('[data-gallery=\"Renamed Smoke Gallery\"]').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:180,clientY:300}));document.querySelector('[data-context-action=duplicate]').click()");
-  await delay(100);
+  await until("state.galleries.some(gallery=>gallery.name==='Renamed Smoke Gallery Copy')");
   if (!(await evaluate("state.galleries.some(gallery=>gallery.name==='Renamed Smoke Gallery Copy')"))) throw new Error('Collection context menu did not duplicate the selected collection.');
   await evaluate("document.querySelector('[data-gallery=\"Renamed Smoke Gallery Copy\"]').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:180,clientY:300}));document.querySelector('[data-context-action=delete]').click();document.querySelector('[data-action=confirm-delete-gallery]').click()");
   await delay(30);

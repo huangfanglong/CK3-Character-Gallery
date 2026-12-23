@@ -690,9 +690,9 @@ app.whenReady().then(async () => {
   }, { useSystemPicker: false });
   session.fromPartition('capture-hud').setDisplayMediaRequestHandler((_request, callback) => callback({}), { useSystemPicker: false });
   session.fromPartition('game-dock').setDisplayMediaRequestHandler((_request, callback) => callback({}), { useSystemPicker: false });
-  await ensureData();
   ensureCaptureHud();
   ensureGameDock();
+  /* The page opens the archive, because only it can show a problem and offer Try again. */
   await createWindow();
   await ensureGameDock().start();
   if (isDev && process.env.CK3_GALLERY_TEST_DOCK_WINDOW === '1') ensureGameDock().dock?.ensureWindow();

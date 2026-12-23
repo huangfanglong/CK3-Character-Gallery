@@ -66,19 +66,31 @@ class GameDockService {
     this.preferencesPromise = (async () => {
       try {
         if (this.preferencesPath) this.preferences = normalizeDockPreferences(JSON.parse(await fs.readFile(this.preferencesPath, 'utf8')));
+        this.preferencesLoaded = true;
       } catch (error) {
         if (error.code !== 'ENOENT') this.logger.error('Game dock preferences could not be read:', error);
-      } finally {
-        this.preferencesLoaded = true;
+        /* A file that another program holds still has the user's choices. Nothing is saved over
+           it, and the next request reads it again. */
+        this.preferencesLoaded = !error.code || error.code === 'ENOENT';
       }
+      if (this.preferencesLoaded && this.serviceStarted) this.adoptPreferences();
       return this.preferences;
     })();
     try { return await this.preferencesPromise; }
     finally { this.preferencesPromise = null; }
   }
 
+  /* The dock runs with the defaults until a file that was in use at the start can be read. */
+  adoptPreferences() {
+    this.dock.syncPreferences(this.preferences);
+    this.setEnabled(this.preferences.enabled);
+    this.syncLibrary(this.dock.state.collections.map((name) => ({ name })));
+    void this.start().catch((error) => this.logger.error('The game dock could not take over its settings:', error));
+  }
+
   async savePreferences() {
     if (!this.preferencesPath) return;
+    if (!this.preferencesLoaded) throw new Error('Nothing was saved, because another program is using your dock settings. Try again in a moment.');
     const preferences = { ...this.preferences, liveLink: { ...this.preferences.liveLink } };
     const save = this.preferencesSaveQueue.catch(() => {}).then(async () => {
       const temporary = `${this.preferencesPath}.tmp`;
