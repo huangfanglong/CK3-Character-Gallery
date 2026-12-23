@@ -154,6 +154,13 @@ vm.runInContext(fs.readFileSync(require.resolve('../renderer/character-records.j
   unloaded.state.preview = false;
   assert.equal(await unloaded.saveLibrary(), true);
   assert.equal(unloaded.desktop.saves, 1);
+  unloaded.state.startupWarning = 'A recovery copy of the original archive was saved as galleries.json.corrupt-123456.';
+  unloaded.desktop.save = async () => ({ recoveryCopiesRemoved: 0 });
+  assert.equal(await unloaded.saveLibrary(), true);
+  assert.match(unloaded.state.startupWarning, /recovery copy/, 'A save that keeps the recovery copy keeps its warning.');
+  unloaded.desktop.save = async () => ({ recoveryCopiesRemoved: 1 });
+  assert.equal(await unloaded.saveLibrary(), true);
+  assert.equal(unloaded.state.startupWarning, '', 'Removing recovery copies also removes their stale warning.');
 
   /* Copying portraits takes time, in which the user can click again or go on working. */
   const importing = vm.createContext({

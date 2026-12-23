@@ -373,7 +373,11 @@ ipcMain.handle('library:load', async () => {
 
 ipcMain.handle('library:save', async (_event, galleries) => {
   if (archiveShuttingDown) throw new Error('The archive is shutting down. No new saves can be queued.');
-  const save = archiveSaveQueue.catch(() => {}).then(() => saveArchive(dataDirectory(), galleries));
+  const save = archiveSaveQueue.catch(() => {}).then(async () => {
+    const result = await saveArchive(dataDirectory(), galleries);
+    if (result.recoveryCopiesRemoved && archiveRecoveryWarning?.recoveryFile) archiveRecoveryWarning = null;
+    return result;
+  });
   archiveSaveQueue = save;
   return save;
 });

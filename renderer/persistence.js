@@ -130,8 +130,9 @@ async function saveLibrary() {
     )),
   }));
   try {
-    const saved = Boolean(await desktop.save(galleries));
+    const saved = await desktop.save(galleries);
     if (!saved) throw new Error('The archive save did not complete.');
+    if (saved.recoveryCopiesRemoved && state.startupWarning.includes('recovery copy')) state.startupWarning = '';
     syncGameDockLibrary();
     render();
     return true;

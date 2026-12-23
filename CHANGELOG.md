@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 #### Archive and Collections
 - One damaged record no longer hides the whole archive. The app opens everything else, says what it could not load, and keeps a copy of the original file.
+- Recovery copies of damaged archives no longer keep characters or collection names that are later removed from the archive.
 - An archive that could not be opened is no longer overwritten.
 - The app no longer closes without a message when its archive is in use at launch.
 - Dragging a card no longer scrambles the order of collections with more than 48 characters.

@@ -133,7 +133,46 @@ async function main() {
     assert.ok(unique.galleries.every((gallery) => gallery.name.length <= 120));
     assert.equal(unique.galleries[0].characters[0].id, 'a');
     assert.equal(unique.galleries[1].characters[0].id, 'b');
-    console.log('Archive store test passed: fresh setup, corrupt-file recovery, invalid-root recovery, damaged-entry recovery, odd values, warnings, unique IDs and names, name capping, and atomic saves.');
+
+    /* Data removed from the archive must not live on in a recovery copy. */
+    const retentionRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ck3-archive-retention-'));
+    try {
+      const privateRecord = { id: 'private', name: 'Private record', note: 'private note', dna: 'genes={ hair_color={ 1 2 3 4 } }', images: [] };
+      const damagedArchive = JSON.stringify([{ name: 'Private Court', characters: [privateRecord, { id: 'broken', name: 'Broken', dna: 5 }] }]);
+      const retentionFile = path.join(retentionRoot, 'galleries.json');
+      await fs.writeFile(retentionFile, damagedArchive);
+      const recoveredPrivate = await ensureArchive(retentionRoot, { now: () => 123464 });
+      const privateBackup = path.join(retentionRoot, 'galleries.json.corrupt-123464');
+      assert.equal(recoveredPrivate.recoveryFile, privateBackup);
+      assert.equal(await fs.readFile(privateBackup, 'utf8'), damagedArchive);
+
+      const edited = [{ name: 'Private Court', characters: [{ ...privateRecord, note: 'edited note' }] }];
+      assert.deepEqual(await saveArchive(retentionRoot, edited), { recoveryCopiesRemoved: 0 }, 'An edit that removes no archive content leaves recovery copies alone.');
+      assert.equal(await fs.readFile(privateBackup, 'utf8'), damagedArchive);
+
+      assert.deepEqual(await saveArchive(retentionRoot, [{ name: 'Private Court', characters: [] }]), { recoveryCopiesRemoved: 1 }, 'Removing a record removes its recovery copy.');
+      await assert.rejects(fs.access(privateBackup), (error) => error.code === 'ENOENT', 'A deleted character must not survive in a recovery copy.');
+      assert.equal((await fs.readdir(retentionRoot)).some((name) => name.startsWith('galleries.json.corrupt-')), false);
+      assert.equal((await fs.readFile(retentionFile, 'utf8')).includes('private note'), false);
+
+      await fs.writeFile(retentionFile, damagedArchive);
+      const recoveredAgain = await ensureArchive(retentionRoot, { now: () => 123465 });
+      const secondBackup = path.join(retentionRoot, 'galleries.json.corrupt-123465');
+      assert.equal(recoveredAgain.recoveryFile, secondBackup);
+      assert.deepEqual(await saveArchive(retentionRoot, [{ name: 'Renamed Court', characters: [privateRecord] }]), { recoveryCopiesRemoved: 1 }, 'Removing a collection name also removes its recovery copy.');
+      await assert.rejects(fs.access(secondBackup), (error) => error.code === 'ENOENT', 'A deleted collection name must not survive in a recovery copy.');
+
+      await fs.writeFile(retentionFile, damagedArchive);
+      await ensureArchive(retentionRoot, { now: () => 123466 });
+      const thirdBackup = path.join(retentionRoot, 'galleries.json.corrupt-123466');
+      await fs.writeFile(retentionFile, '{ broken');
+      assert.deepEqual(await saveArchive(retentionRoot, [{ name: 'Private Court', characters: [privateRecord] }]), { recoveryCopiesRemoved: 1 }, 'A save that cannot read the previous archive still removes recovery copies it cannot compare.');
+      await assert.rejects(fs.access(thirdBackup), (error) => error.code === 'ENOENT');
+    } finally {
+      await fs.rm(retentionRoot, { recursive: true, force: true });
+    }
+
+    console.log('Archive store test passed: fresh setup, corrupt-file recovery, invalid-root recovery, damaged-entry recovery, odd values, warnings, unique IDs and names, name capping, recovery cleanup after deletion, and atomic saves.');
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

@@ -5,10 +5,12 @@ const { MAX_COLLECTION_NAME_LENGTH } = require('./collection-rules.cjs');
 
 const defaultGalleries = () => [{ name: 'Default', characters: [] }];
 
-async function writeArchiveFile(file, galleries) {
+/* `beforeCommit` runs once the new file is complete, before it replaces the old one. */
+async function writeArchiveFile(file, galleries, beforeCommit) {
   const temporary = `${file}.tmp`;
   try {
     await fs.writeFile(temporary, JSON.stringify(galleries, null, 2));
+    if (beforeCommit) await beforeCommit();
     await fs.rename(temporary, file);
   } catch (error) {
     try { await fs.rm(temporary, { force: true }); }
@@ -36,6 +38,35 @@ function validCollection(gallery) {
 function validArchive(galleries) {
   return Array.isArray(galleries)
     && galleries.every((gallery) => validCollection(gallery) && gallery.characters.every(validCharacter));
+}
+
+/* A save replaces the archive, so a recovery copy of an older version would keep data
+   the user just removed (or renamed away). Read the previous valid archive to tell the
+   two apart. */
+async function readArchiveFile(file) {
+  try {
+    const parsed = JSON.parse(await fs.readFile(file, 'utf8'));
+    return validArchive(parsed) ? parsed : null;
+  } catch { return null; }
+}
+
+function removesArchiveContent(previous, next) {
+  const count = (values) => values.reduce((counts, value) => counts.set(value, (counts.get(value) || 0) + 1), new Map());
+  const beforeNames = count(previous.map((gallery) => gallery.name));
+  const afterNames = count(next.map((gallery) => gallery.name));
+  const beforeIds = count(previous.flatMap((gallery) => gallery.characters.map((character) => character.id)));
+  const afterIds = count(next.flatMap((gallery) => gallery.characters.map((character) => character.id)));
+  return [...beforeNames].some(([name, amount]) => (afterNames.get(name) || 0) < amount)
+    || [...beforeIds].some(([id, amount]) => (afterIds.get(id) || 0) < amount);
+}
+
+async function removeRecoveryCopies(file) {
+  const prefix = `${path.basename(file)}.corrupt-`;
+  const directory = path.dirname(file);
+  const entries = await fs.readdir(directory, { withFileTypes: true });
+  const copies = entries.filter((entry) => entry.isFile() && entry.name.startsWith(prefix) && /^\d+$/.test(entry.name.slice(prefix.length)));
+  await Promise.all(copies.map((entry) => fs.unlink(path.join(directory, entry.name))));
+  return copies.length;
 }
 
 /* The gallery shows these fields, sorts by them and searches in them. An object in place of
@@ -205,8 +236,15 @@ async function saveArchive(directory, galleries) {
   if (!validArchive(galleries)) throw new Error('The archive must contain valid collections and character records.');
   await fs.mkdir(path.join(directory, 'images'), { recursive: true });
   const file = path.join(directory, 'galleries.json');
-  await writeArchiveFile(file, galleries);
-  return true;
+  const previous = await readArchiveFile(file);
+  let recoveryCopiesRemoved = 0;
+  /* Without a readable previous archive the save cannot tell what it removed, so do not
+     leave older copies it might contain behind. */
+  const removesContent = !previous || removesArchiveContent(previous, galleries);
+  await writeArchiveFile(file, galleries, removesContent ? async () => {
+    recoveryCopiesRemoved = await removeRecoveryCopies(file);
+  } : null);
+  return { recoveryCopiesRemoved };
 }
 
 module.exports = { ensureArchive, saveArchive, usableCharacter };
