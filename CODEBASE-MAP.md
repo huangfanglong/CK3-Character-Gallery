@@ -1,7 +1,7 @@
 # CK3 Character Gallery Codebase Map
 
 Project: Electron desktop archive for CK3 character portraits and DNA  
-Package version: 4.0.0 | Latest changelog release: 4.0.0
+Package version: 4.0.1 | Latest changelog release: 4.0.1
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -444,8 +444,12 @@ Package version: 4.0.0 | Latest changelog release: 4.0.0
 │    part of CI. With --ck3 the framing check measures the running CK3.        │
 │                                                                              │
 │  Windows CI (.github/workflows/ci.yml):                                      │
-│    npm ci -> license check -> npm test -> three capture runtime smokes ->    │
-│    package:win:dir -> packaged portrait-worker smoke.                        │
+│    npm ci -> license check -> release notes check -> npm test -> three       │
+│    capture runtime smokes -> package:win:dir -> packaged portrait-worker     │
+│    and game-dock smokes. On main, a version without a release is then        │
+│    built from source (package:win), checked with both packaged smokes and    │
+│    published with its changelog section, which scripts/release-notes.cjs     │
+│    prints.                                                                   │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
 

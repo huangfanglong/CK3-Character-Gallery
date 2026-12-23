@@ -5,6 +5,45 @@ All notable changes to CK3 Character Gallery will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.0.1] - 2026-12-22
+
+### Added
+- The app now runs only once at a time. Starting it again shows the window that is already open.
+- A clear message with a "Try again" button when the archive cannot be opened, for example because another program is using it.
+- Cards can be dropped in the empty space below the last row to move them to the end of a collection.
+- New versions are now built from the source code by GitHub Actions and published on the [Releases page](https://github.com/huangfanglong/CK3-Character-Gallery/releases).
+
+### Fixed
+
+#### Archive and Collections
+- One damaged record no longer hides the whole archive. The app opens everything else, says what it could not load, and keeps a copy of the original file.
+- An archive that could not be opened is no longer overwritten.
+- The app no longer closes without a message when its archive is in use at launch.
+- Dragging a card no longer scrambles the order of collections with more than 48 characters.
+- Reordering collections during a search is now saved.
+- Moving collections no longer deletes one of two with the same name.
+- The first character is no longer lost in an archive without collections.
+- Empty portrait entries no longer show the wrong cover or delete the wrong portrait.
+- Double-clicking Import no longer imports a collection twice.
+- Odd values in an exported collection no longer stop its import.
+- An import that could not be saved no longer leaves portrait files behind.
+
+#### CK3 Game Dock and Live Game Link
+- Portraits captured while CK3 runs in a window are no longer offset.
+- Renaming a collection no longer changes where the dock saves.
+- Dock settings are no longer replaced by the defaults when their file is in use at launch.
+- Closing a draft no longer removes Undo for applied DNA.
+- Turning Live Game Link off no longer discards an open draft.
+- Selecting another character no longer stops a running Live Game Link scan.
+- Live Game Link no longer repeats a failed search or setup every second.
+- The dock no longer reports a failure while Import or Apply is still running.
+- "Try again" in the dock now uses the new CK3 window after the game was restarted.
+- Closing the gallery during a capture no longer causes an error.
+- Live Game Link now says correctly how often it reads CK3: about once a second while it is on and CK3 is in front.
+
+#### Development
+- The window tests no longer fail on slow computers.
+
 ## [4.0.0] - 2026-11-21
 
 ### Added

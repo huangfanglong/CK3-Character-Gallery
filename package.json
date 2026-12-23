@@ -1,6 +1,6 @@
 {
   "name": "ck3-character-gallery",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "private": true,
   "author": "Huang Fang Long",
   "license": "MIT",
@@ -11,6 +11,7 @@
     "postinstall": "node node_modules/electron/install.js",
     "lint": "eslint .",
     "licenses:check": "node scripts/check-licenses.cjs",
+    "release:notes": "node scripts/release-notes.cjs",
     "test:archive": "node scripts/test-archive-store.cjs",
     "test:portraits": "node scripts/test-portrait-processor.cjs && node scripts/test-portrait-worker.cjs && node scripts/test-portrait-source-manager.cjs && node scripts/test-portrait-preview-store.cjs",
     "test:playback": "node scripts/test-portrait-playback.cjs",

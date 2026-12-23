@@ -89,6 +89,8 @@ npm run package:win
 
 Build output goes to `release/`.
 
+When a new version reaches `main`, GitHub Actions builds the same executable from source and publishes it on the [Releases page](https://github.com/huangfanglong/CK3-Character-Gallery/releases). `package.json`, `package-lock.json` and [CHANGELOG.md](CHANGELOG.md) must agree on the version. Its changelog section becomes the release notes.
+
 ## Shortcuts
 
 | Shortcut | Action |
