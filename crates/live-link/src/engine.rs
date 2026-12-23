@@ -3,16 +3,16 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 use crate::image::Image;
 use crate::layout::{Layout, window_vtable};
-use crate::process::{Access, Memory, Process, check_running};
+use crate::process::{Access, Memory, Process, Stop};
 use crate::session::{Fingerprint, Session};
 use crate::{Applied, Game, Import, Target, catalog, dna, windows};
 
@@ -34,6 +34,9 @@ pub(crate) struct Engine {
     session: Option<Session>,
     setup_failure: Option<SetupFailure>,
     undo: Option<Undo>,
+    /// Locked while the game is changed. An engine that takes the place of another one that is
+    /// stuck gets the same lock.
+    pub changes: Arc<Mutex<()>>,
 }
 
 struct SetupFailure {
@@ -82,6 +85,7 @@ impl Engine {
             session: None,
             setup_failure: None,
             undo: None,
+            changes: Arc::default(),
         }
     }
 
@@ -97,7 +101,7 @@ impl Engine {
     /// `resumed` marks the first time after CK3 came back to the front. Whatever failed before may
     /// work now, so it starts without the pauses. Only the search of the whole heap keeps its own,
     /// because it takes long.
-    pub fn detect(&mut self, game: &Game, resumed: bool, stop: &AtomicBool) -> Result<Target> {
+    pub fn detect(&mut self, game: &Game, resumed: bool, stop: &Stop) -> Result<Target> {
         check_game(game)?;
         if resumed {
             self.setup_failure = None;
@@ -110,7 +114,7 @@ impl Engine {
         Ok(session.read_character(&memory, true)?.target())
     }
 
-    pub fn import(&mut self, game: &Game, stop: &AtomicBool) -> Result<Import> {
+    pub fn import(&mut self, game: &Game, stop: &Stop) -> Result<Import> {
         check_game(game)?;
         self.undo = None;
         let (session, process) = self.open_game(game, Access::Read, false, stop)?;
@@ -123,9 +127,11 @@ impl Engine {
         })
     }
 
-    pub fn apply(&mut self, game: &Game, dna: &str, stop: &AtomicBool) -> Result<Applied> {
+    pub fn apply(&mut self, game: &Game, dna: &str, stop: &Stop) -> Result<Applied> {
         check_game(game)?;
         self.undo = None;
+        // The DNA that is there now has to be the original for Undo, so an older change ends first.
+        drop(begin_change(&self.changes, stop)?);
         let (session, process) = self.open_game(game, Access::Read, false, stop)?;
         let memory = Memory::new(&*process, stop);
         let expected = session.read_character(&memory, false)?;
@@ -142,7 +148,7 @@ impl Engine {
             return Err(problem.into());
         }
         let address = current.dna_address();
-        check_running(stop)?;
+        let _change = begin_change(&self.changes, stop)?;
         if !write_verified(&*process, address, &raw) {
             let problem = if write_verified(&*process, address, &current.raw) {
                 "The DNA write did not verify, so the original DNA was restored."
@@ -165,7 +171,7 @@ impl Engine {
         })
     }
 
-    pub fn undo(&mut self, game: &Game, stop: &AtomicBool) -> Result<Target> {
+    pub fn undo(&mut self, game: &Game, stop: &Stop) -> Result<Target> {
         check_game(game)?;
         let now = (self.clock)();
         self.undo = self.undo.take().filter(|undo| now < undo.expires_at);
@@ -180,7 +186,7 @@ impl Engine {
         if current.raw != undo.applied {
             return Err("CK3 changed the DNA after it was applied. Undo was refused to avoid overwriting a newer change.".into());
         }
-        check_running(stop)?;
+        let _change = begin_change(&self.changes, stop)?;
         if !write_verified(&*process, current.dna_address(), &undo.original) {
             return Err(
                 "Undo could not be verified. Check the character before saving this CK3 session."
@@ -197,7 +203,7 @@ impl Engine {
         game: &Game,
         access: Access,
         background: bool,
-        stop: &AtomicBool,
+        stop: &Stop,
     ) -> Result<(&mut Session, Box<dyn Process>)> {
         let session = match self.session.take() {
             Some(session) if is_same_game(&session.game, game) => session,
@@ -218,12 +224,7 @@ impl Engine {
     /// longer each time, up to a minute. The app offers no action before a character is found, so
     /// returning to CK3 is what retries at once (see `detect`), as do a restarted CK3 and turning
     /// the link off and on.
-    fn prepare_session(
-        &mut self,
-        game: &Game,
-        background: bool,
-        stop: &AtomicBool,
-    ) -> Result<Session> {
+    fn prepare_session(&mut self, game: &Game, background: bool, stop: &Stop) -> Result<Session> {
         let failure = self
             .setup_failure
             .as_ref()
@@ -237,12 +238,14 @@ impl Engine {
         let pause = failure.map_or(SETUP_PAUSE, |last| (last.pause * 2).min(MAX_SETUP_PAUSE));
         let process = (self.open)(game, Access::Read)?;
         let session = self.set_up(game, &Memory::new(&*process, stop));
-        self.setup_failure = session.as_ref().err().map(|error| SetupFailure {
-            game: game.clone(),
-            error: error.clone(),
-            pause,
-            retry_at: (self.clock)() + pause,
-        });
+        if !session.as_ref().is_err_and(Error::is_stopped) {
+            self.setup_failure = session.as_ref().err().map(|error| SetupFailure {
+                game: game.clone(),
+                error: error.clone(),
+                pause,
+                retry_at: (self.clock)() + pause,
+            });
+        }
         session
     }
 
@@ -295,7 +298,21 @@ fn check_same(current: &Fingerprint, expected: &Fingerprint) -> Result<()> {
     Ok(())
 }
 
-/// Writes `raw` and reads it back. This never asks whether the link was turned off: a change that
+/// Waits until nobody else changes the game, and keeps others from it. An engine that was stuck and
+/// goes on later is stopped here, because the one in its place may have changed the game since.
+fn begin_change<'a>(changes: &'a Mutex<()>, stop: &Stop) -> Result<MutexGuard<'a, ()>> {
+    loop {
+        let change = changes.try_lock();
+        stop.check()?;
+        match change {
+            Ok(change) => return Ok(change),
+            Err(TryLockError::Poisoned(change)) => return Ok(change.into_inner()),
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// Writes `raw` and reads it back. This never asks whether the request was stopped: a change that
 /// has begun is always finished and checked.
 fn write_verified(process: &dyn Process, address: u64, raw: &[u8]) -> bool {
     let mut written = vec![0; raw.len()];
@@ -303,14 +320,14 @@ fn write_verified(process: &dyn Process, address: u64, raw: &[u8]) -> bool {
 }
 
 /// The content of `ck3.exe` and its SHA-256, which tells one build from another.
-fn read_executable(path: &Path, stop: &AtomicBool) -> Result<(Vec<u8>, String)> {
+fn read_executable(path: &Path, stop: &Stop) -> Result<(Vec<u8>, String)> {
     let unreadable = |error| format!("CK3’s executable could not be read. {error}");
     let mut file = File::open(path).map_err(unreadable)?;
     let size = file.metadata().map_err(unreadable)?.len();
     let mut bytes = Vec::with_capacity(size as usize);
     let mut hash = Sha256::new();
     loop {
-        check_running(stop)?;
+        stop.check()?;
         let start = bytes.len();
         let count = (&mut file)
             .take(1024 * 1024)

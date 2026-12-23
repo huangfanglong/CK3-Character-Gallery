@@ -41,7 +41,18 @@ fn sample_settings() -> Settings {
             },
         )]
         .into(),
+        whole_window_frames: Default::default(),
         loop_search_seconds: 7,
+    }
+}
+
+/// The same as version 4 stored them. Its frames belong to pictures of the whole window.
+fn settings_of_version_4() -> Settings {
+    let settings = sample_settings();
+    Settings {
+        capture_frames: Default::default(),
+        whole_window_frames: settings.capture_frames,
+        ..settings
     }
 }
 
@@ -105,6 +116,7 @@ fn unusable_settings_are_replaced_one_by_one() {
                 }
             )]
             .into(),
+            whole_window_frames: Default::default(),
             loop_search_seconds: 25,
         }
     );
@@ -165,7 +177,7 @@ fn settings_of_version_4_are_taken_over_once() {
     );
     let database = profile.join("Local Storage").join("leveldb");
     let settings = Settings::load(&data_dir, Some(&profile)).unwrap();
-    assert_eq!(settings, sample_settings());
+    assert_eq!(settings, settings_of_version_4());
     assert_eq!(names_in(&database), ["000003.log", "LOCK", "LOG"]);
     assert_eq!(
         fs::read(database.join("000003.log")).unwrap(),
@@ -188,13 +200,16 @@ fn the_newest_values_of_version_4_count() {
         let profile = old_profile(&folder.join(name), files);
         Settings::load(&folder.join(name), Some(&profile)).unwrap()
     };
-    assert_eq!(load("table", &[("000003.ldb", TABLE)]), sample_settings());
+    assert_eq!(
+        load("table", &[("000003.ldb", TABLE)]),
+        settings_of_version_4()
+    );
     // The log changes the favorites and the living contact sheet, and deletes the seconds.
     let expected = Settings {
         favorites: vec!["c3".into(), "é-你好".into(), "a1".into()],
         living_contact: false,
         loop_search_seconds: 2,
-        ..sample_settings()
+        ..settings_of_version_4()
     };
     assert_eq!(
         load(
@@ -232,7 +247,7 @@ fn an_unusable_old_profile_means_defaults() {
     assert!(!data_dir.exists());
     assert_eq!(
         load(&profile),
-        sample_settings(),
+        settings_of_version_4(),
         "The next start takes them over."
     );
 }

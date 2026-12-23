@@ -1,5 +1,6 @@
 //! Times in the archive are milliseconds since 1970.
 
+use std::ops::RangeInclusive;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -34,48 +35,58 @@ pub(crate) fn read_time(value: &Value) -> Option<i64> {
     (time.abs() <= LIMIT).then_some(time.round() as i64)
 }
 
-/// Reads `2026-12-22` or `2026-12-22T21:45:00.500+01:00`. A time without an offset is UTC.
+/// Reads `2026-12-22` or `2026-12-22T21:45:00.500+01:00`. A time without an offset is UTC. Anything
+/// that is not quite like that is no date, because a guess could be days off.
 fn read_date(text: &str) -> Option<f64> {
     let (date, time) = text.split_once(['T', 't', ' ']).unwrap_or((text, "0"));
-    let mut parts = date.split('-').map(|part| part.parse::<i64>().ok());
-    let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
-    if parts.next().is_some()
-        || !(0..=9999).contains(&year)
-        || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-    {
+    let mut parts = date.split('-');
+    let year = read_number(parts.next()?, 4..=4, 0..=9999)?;
+    let month = read_number(parts.next()?, 1..=2, 1..=12)?;
+    let first = days_since_1970(year, month, 1);
+    let next = days_since_1970(year + month / 12, month % 12 + 1, 1);
+    let day = read_number(parts.next()?, 1..=2, 1..=next - first)?;
+    if parts.next().is_some() {
         return None;
     }
 
     let (time, offset) = time.split_at(time.find(['Z', 'z', '+', '-']).unwrap_or(time.len()));
-    let mut seconds = (days_since_1970(year, month, day) * 86_400) as f64 - read_offset(offset)?;
-    let mut parts = time.split(':');
-    for unit in [3600.0, 60.0, 1.0] {
-        if let Some(part) = parts.next() {
-            seconds += trim(part).parse::<f64>().ok()? * unit;
-        }
+    let mut parts = trim(time).split(':');
+    let hours = read_number(parts.next()?, 1..=2, 0..=23)?;
+    let minutes = read_number(parts.next().unwrap_or("00"), 2..=2, 0..=59)?;
+    let seconds = parts.next().unwrap_or("00");
+    let (whole, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
+    read_number(whole, 2..=2, 0..=59)?;
+    if parts.next().is_some() || !fraction.bytes().all(|digit| digit.is_ascii_digit()) {
+        return None;
     }
-    parts.next().is_none().then_some(seconds * 1000.0)
+    let minutes = ((first + day - 1) * 24 + hours) * 60 + minutes - read_offset(offset)?;
+    Some((minutes as f64 * 60.0 + seconds.parse::<f64>().ok()?) * 1000.0)
 }
 
-/// The seconds in `Z`, `+01:00`, `-0530` or an empty text.
-fn read_offset(text: &str) -> Option<f64> {
-    let digits = text.replace(['Z', 'z', '+', '-', ':'], "");
-    if digits.is_empty() {
-        return Some(0.0);
+/// The minutes in `Z`, `+01:00`, `-0530`, `+01` or an empty text.
+fn read_offset(text: &str) -> Option<i64> {
+    if matches!(text, "" | "Z" | "z") {
+        return Some(0);
     }
-    let hours: f64 = digits.get(..2)?.parse().ok()?;
-    let minutes: f64 = digits
-        .get(2..)
-        .filter(|rest| !rest.is_empty())
-        .map_or(Ok(0.0), str::parse)
-        .ok()?;
-    let seconds = hours * 3600.0 + minutes * 60.0;
-    Some(if text.starts_with('-') {
-        -seconds
-    } else {
-        seconds
-    })
+    let sign = if text.starts_with('-') { -1 } else { 1 };
+    let (hours, minutes) = text.get(1..)?.split_at_checked(2)?;
+    let hours = read_number(hours, 2..=2, 0..=23)?;
+    let minutes = match minutes {
+        "" => 0,
+        minutes => read_number(minutes.strip_prefix(':').unwrap_or(minutes), 2..=2, 0..=59)?,
+    };
+    Some(sign * (hours * 60 + minutes))
+}
+
+/// Unlike `parse`, this takes no signs, and only so many digits.
+fn read_number(
+    text: &str,
+    digits: RangeInclusive<usize>,
+    valid: RangeInclusive<i64>,
+) -> Option<i64> {
+    let is_number = digits.contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+    let number = is_number.then(|| text.parse().ok())??;
+    valid.contains(&number).then_some(number)
 }
 
 /// Counts in years that start in March, so that a leap day is the last day of its year.

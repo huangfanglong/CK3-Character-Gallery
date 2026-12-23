@@ -47,10 +47,11 @@ pub enum Panel {
         message: String,
         undo_until: i64,
     },
-    /// `live` when it is about the link to the game.
+    /// `live` when it is about the link to the game, `again` when it can be tried again.
     Error {
         message: String,
         live: bool,
+        again: bool,
     },
 }
 
@@ -123,7 +124,8 @@ pub enum Command {
 #[derive(Default)]
 pub struct Dock {
     prefs: DockPreferences,
-    /// False while another program holds the file with the dock's settings.
+    /// False while another program holds the file with the dock's settings. The dock stays away
+    /// until then, because the user may have turned it off or chosen another collection.
     prefs_loaded: bool,
     /// The windows over the game. There are none in tests.
     surface: Option<Surface>,
@@ -151,9 +153,10 @@ pub struct Dock {
     next_look: f64,
     applied: Option<Applied>,
     applies: u64,
-    /// What the link does at the moment, and when the dock stops waiting for its answer.
+    /// What the link does at the moment.
     link_work: Option<LinkWork>,
-    link_deadline: Option<f64>,
+    /// When Apply stops waiting for the clipboard, which it reads first.
+    clipboard_until: Option<f64>,
     /// What "Try again" repeats after an error of the link.
     last_link_action: Option<LinkAction>,
     /// Rises when the link is turned off, so that late answers are ignored.
@@ -204,17 +207,8 @@ impl Dock {
 }
 
 impl Gallery {
-    /// Begins once the archive is open. The dock runs with the defaults as long as another program
-    /// holds the file with its settings.
-    pub fn start_dock(&mut self, tx: &mut Tx) {
-        if self.load_dock_settings(tx).is_err() {
-            self.follow_game();
-            self.publish_dock();
-        }
-    }
-
-    /// Reads the dock's settings and carries them out.
-    pub fn load_dock_settings(&mut self, tx: &mut Tx) -> Result<(), String> {
+    /// Reads the dock's settings, and starts the dock with them.
+    pub fn load_dock_settings(&mut self) -> Result<(), String> {
         self.dock.prefs = DockPreferences::load(&self.data_dir)?;
         self.dock.prefs_loaded = true;
         if let Some(link) = &self.dock.link {
@@ -222,25 +216,29 @@ impl Gallery {
         }
         if self.dock.prefs.enabled {
             self.follow_game();
-        } else {
-            self.stop_following_game(tx);
-        }
-        let undecided = self.dock.prefs.live_link == LinkChoice::Undecided;
-        if undecided && self.dialog.is_none() {
-            self.dialog = Some(Dialog::LiveLinkConsent);
         }
         self.publish_dock();
         Ok(())
     }
 
+    /// Asks once whether the link may be used, as soon as nothing else is open. True if it does.
+    fn ask_about_link(&mut self) -> bool {
+        let undecided =
+            self.dock.prefs_loaded && self.dock.prefs.live_link == LinkChoice::Undecided;
+        let asks = undecided && self.dialog.is_none() && self.popup.is_none();
+        if asks {
+            self.dialog = Some(Dialog::LiveLinkConsent);
+        }
+        asks
+    }
+
     /// Changes the dock's settings, but never before the user's own were read.
     fn change_dock_prefs(
         &mut self,
-        tx: &mut Tx,
         change: impl FnOnce(&mut DockPreferences),
     ) -> Result<(), String> {
         if !self.dock.prefs_loaded {
-            self.load_dock_settings(tx)?;
+            self.load_dock_settings()?;
         }
         let mut changed = self.dock.prefs.clone();
         change(&mut changed);
@@ -251,7 +249,7 @@ impl Gallery {
 
     pub fn toggle_dock(&mut self, tx: &mut Tx) {
         let enabled = !self.dock.prefs.enabled;
-        if let Err(error) = self.change_dock_prefs(tx, |prefs| prefs.enabled = enabled) {
+        if let Err(error) = self.change_dock_prefs(|prefs| prefs.enabled = enabled) {
             return self.inform(error, tx);
         }
         if !enabled {
@@ -411,21 +409,21 @@ impl Gallery {
             Command::ViewInGallery => self.view_draft(tx),
             Command::Retry => self.retry_draft(tx),
             Command::ChooseCollection(name) => {
-                if let Err(error) = self.change_dock_prefs(tx, |prefs| prefs.collection = name) {
+                if let Err(error) = self.change_dock_prefs(|prefs| prefs.collection = name) {
                     self.inform(error, tx);
                 }
             }
             Command::SetPosition(position) => {
                 let change = |prefs: &mut DockPreferences| prefs.position = position;
-                if let Err(error) = self.change_dock_prefs(tx, change) {
+                if let Err(error) = self.change_dock_prefs(change) {
                     self.inform(error, tx);
                 }
             }
             Command::SetLoopSeconds(seconds) => self.set_loop_seconds(seconds, tx),
             Command::Disable => self.toggle_dock(tx),
-            Command::Import => self.link_import(tx),
+            Command::Import => self.link_import(),
             Command::Apply => self.link_apply(tx),
-            Command::UndoApply => self.link_undo(tx),
+            Command::UndoApply => self.link_undo(),
             Command::CloseLinkError => self.close_link_error(),
             Command::RetryLink => self.retry_link(tx),
         }
@@ -437,6 +435,7 @@ impl Gallery {
         self.dock.panel = Panel::Error {
             message: message.into(),
             live: false,
+            again: true,
         };
         self.publish_dock();
     }
@@ -463,10 +462,10 @@ impl Gallery {
 
     /// Without this, a renamed destination would look deleted, and later characters would go
     /// to another collection.
-    pub fn dock_collection_renamed(&mut self, old: &str, new: &str, tx: &mut Tx) {
+    pub fn dock_collection_renamed(&mut self, old: &str, new: &str) {
         if self.dock.prefs.collection == old {
             /* Not worth a message: the user did not change a setting. */
-            let _ = self.change_dock_prefs(tx, |prefs| prefs.collection = new.to_owned());
+            let _ = self.change_dock_prefs(|prefs| prefs.collection = new.to_owned());
             self.dock.prefs.collection = new.to_owned();
         }
         if let Some(draft) = self
@@ -484,7 +483,7 @@ impl Gallery {
         self.dock_changed = true;
     }
 
-    /// Runs before every frame of the gallery.
+    /// Runs before every frame of the gallery. True when something in its window changed.
     pub fn poll_dock(&mut self, now: f64, tx: &mut Tx) -> bool {
         let compact = self.dock.game.is_some() && self.dock_panel() == Panel::Compact;
         if compact && self.dock.prefs.enabled && self.dock.surface.is_some() {
@@ -495,11 +494,11 @@ impl Gallery {
             }
             tx.wake_after(std::time::Duration::from_millis(LOOK_INTERVAL_MS));
         }
-        self.give_up_on_link_if_late(now);
+        self.watch_link(now, tx);
         if std::mem::take(&mut self.dock_changed) {
             self.publish_dock();
         }
-        false
+        self.ask_about_link()
     }
 
     fn dock_panel(&self) -> Panel {

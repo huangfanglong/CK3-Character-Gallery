@@ -5,14 +5,13 @@ use std::env;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, dna_error};
 use crate::genes::{GeneCatalog, Node, parse_script};
-use crate::process::check_running;
+use crate::process::Stop;
 use crate::windows::documents_folder;
 
 const MAX_CONFIGURATION: usize = 2_000_000;
@@ -48,11 +47,7 @@ pub(crate) fn user_data_folders() -> Vec<PathBuf> {
 
 /// Reads the genes that the game with this executable uses. Any doubt about the enabled mods is an
 /// error, because the values of a character only have a meaning with exactly the right genes.
-pub(crate) fn load(
-    executable: &Path,
-    user_data: &[PathBuf],
-    stop: &AtomicBool,
-) -> Result<GeneCatalog> {
+pub(crate) fn load(executable: &Path, user_data: &[PathBuf], stop: &Stop) -> Result<GeneCatalog> {
     let base = find_base_folder(executable)?;
     let mut hash = Sha256::new();
     let mut remember = |parts: [&str; 3]| {
@@ -70,7 +65,7 @@ pub(crate) fn load(
         remember(["enabled mods", "", &mods.configuration]);
         let allowed = known_mod_folders(&base, &mods.user_data);
         for entry in &mods.entries {
-            check_running(stop)?;
+            stop.check()?;
             let path = descriptor_path(&mods.user_data, entry)?;
             let name = file_name(&path);
             let text = read_if_present(&path)?.ok_or_else(|| {
@@ -91,7 +86,7 @@ pub(crate) fn load(
     let mut size = 0;
     let mut texts = Vec::new();
     for (name, file) in files {
-        check_running(stop)?;
+        stop.check()?;
         let text = read_if_present(&file.path)?
             .ok_or_else(|| unreadable(&file.path, &io::ErrorKind::NotFound.into()))?;
         size += text.len();

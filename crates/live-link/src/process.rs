@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use crate::error::{Error, Result, optional};
 
@@ -11,6 +13,12 @@ pub(crate) const PAGE: usize = 0x1000;
 pub(crate) const MAX_READ: usize = 256 * 1024 * 1024;
 const SEARCH_CHUNK: usize = 4 * 1024 * 1024;
 const MAX_INSTANCES: usize = 64;
+
+const TURNED_OFF: &str = "Live Game Link was turned off.";
+const GAVE_WAY: &str =
+    "The search for the open character ended, because something newer goes first.";
+pub(crate) const TOO_LATE: &str =
+    "CK3 did not respond in time. The live-game operation was interrupted, and no DNA was written.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Access {
@@ -40,20 +48,50 @@ pub(crate) trait Process {
     fn region(&self, address: u64) -> Option<Region>;
 }
 
-/// Reads from the opened game until the link is turned off.
+/// Says when a request has to end early. Every step before a change of DNA asks this. A change that
+/// has begun is always finished, so a request that was stopped has changed nothing.
+#[derive(Default)]
+pub(crate) struct Stop {
+    /// Raised when the link is turned off.
+    pub turned_off: Arc<AtomicBool>,
+    /// Raised when something newer goes first.
+    pub gives_way: Arc<AtomicBool>,
+    pub deadline: Option<Instant>,
+    /// When the request asked last, which shows that it is not stuck.
+    pub asked: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Stop {
+    pub fn check(&self) -> Result<()> {
+        let now = Instant::now();
+        *lock(&self.asked) = Some(now);
+        let problem = if self.turned_off.load(Ordering::Relaxed) {
+            TURNED_OFF
+        } else if self.gives_way.load(Ordering::Relaxed) {
+            GAVE_WAY
+        } else if self.deadline.is_some_and(|deadline| now >= deadline) {
+            TOO_LATE
+        } else {
+            return Ok(());
+        };
+        Err(Error::Stopped(problem))
+    }
+}
+
+/// Reads from the opened game until the request is stopped.
 #[derive(Clone, Copy)]
 pub(crate) struct Memory<'a> {
     pub process: &'a dyn Process,
-    pub stop: &'a AtomicBool,
+    pub stop: &'a Stop,
 }
 
 impl<'a> Memory<'a> {
-    pub fn new(process: &'a dyn Process, stop: &'a AtomicBool) -> Self {
+    pub fn new(process: &'a dyn Process, stop: &'a Stop) -> Self {
         Self { process, stop }
     }
 
     pub fn read(&self, address: u64, buffer: &mut [u8]) -> Result<()> {
-        check_running(self.stop)?;
+        self.stop.check()?;
         if self.process.read(address, buffer) {
             return Ok(());
         }
@@ -93,12 +131,9 @@ impl<'a> Memory<'a> {
     }
 }
 
-pub(crate) fn check_running(stop: &AtomicBool) -> Result<()> {
-    if stop.load(Ordering::Relaxed) {
-        Err(Error::Stopped)
-    } else {
-        Ok(())
-    }
+/// Nothing that is locked in this crate can be left half changed by a panic.
+pub(crate) fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Searches all of the game's own memory for objects that start with one of `vtables`.
@@ -109,7 +144,7 @@ pub(crate) fn find_instances(memory: &Memory, vtables: [u64; 2]) -> Result<[Vec<
     while address < USER_SPACE.end
         && let Some(region) = memory.process.region(address)
     {
-        check_running(memory.stop)?;
+        memory.stop.check()?;
         let end = region.base.saturating_add(region.size);
         if end <= address {
             return Err("CK3’s memory-region enumeration did not advance.".into());
@@ -150,7 +185,7 @@ mod tests {
 
     impl Heap {
         fn search(&self) -> Result<[Vec<u64>; 2]> {
-            find_instances(&Memory::new(self, &AtomicBool::new(false)), VTABLES)
+            find_instances(&Memory::new(self, &Stop::default()), VTABLES)
         }
     }
 
@@ -242,7 +277,7 @@ mod tests {
 
     #[test]
     fn limits_a_read_before_it_happens() {
-        let (heap, stop) = (Heap(Vec::new()), AtomicBool::new(false));
+        let (heap, stop) = (Heap(Vec::new()), Stop::default());
         let memory = Memory::new(&heap, &stop);
         assert!(memory.bytes(0x1_0000, MAX_READ + 1).is_err());
     }

@@ -3,14 +3,15 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::{env, fs};
 
 use crate::Game;
 use crate::engine::Engine;
 use crate::image::{CHARACTER, DATABASE, GUI_WINDOW, HANDLER, IDLER, IDLER_GFX, WINDOW};
-use crate::process::{Access, Process, Region, USER_SPACE};
+use crate::process::{Access, Process, Region, Stop, USER_SPACE, lock};
 
 pub(crate) const BASE: u64 = 0x1_4000_0000;
 pub(crate) const TEXT: u64 = BASE + 0x1000;
@@ -49,8 +50,8 @@ const SECTIONS: [(&str, u64, usize, usize, usize); 3] = [
     (".data", DATA, 0x7400, 0xc00, 0x1000),
 ];
 
-/// A request that nobody turns off.
-pub(crate) static RUNNING: AtomicBool = AtomicBool::new(false);
+/// A request that nothing ends early.
+pub(crate) static RUNNING: LazyLock<Stop> = LazyLock::new(Stop::default);
 
 /// The virtual table of a simulated class.
 pub(crate) fn vtable(class: &str) -> u64 {
@@ -94,8 +95,12 @@ pub(crate) struct Simulation {
     pub folder: TestFolder,
     pub game: Game,
     state: Arc<Mutex<State>>,
+    held_write: Arc<Mutex<Option<HeldWrite>>>,
     clock: Arc<AtomicI64>,
 }
+
+/// Tells that a write has begun, and hears when it may go on.
+type HeldWrite = (Sender<()>, Receiver<()>);
 
 impl Simulation {
     pub fn new() -> Self {
@@ -130,6 +135,7 @@ impl Simulation {
             folder,
             game,
             state,
+            held_write: Arc::default(),
             clock: Arc::new(AtomicI64::new(10_000)),
         }
     }
@@ -141,6 +147,15 @@ impl Simulation {
     /// Calls `hook` whenever the game is used. It can change the game meanwhile.
     pub fn on_event(&self, hook: impl FnMut(&mut State, Event) + Send + 'static) {
         self.state().hook = Some(Box::new(hook));
+    }
+
+    /// Lets the next write take as long as the test needs. The receiver tells that it has begun,
+    /// and the sender lets it go on.
+    pub fn hold_write(&self) -> (Receiver<()>, Sender<()>) {
+        let (begun, has_begun) = channel();
+        let (go_on, may_go_on) = channel();
+        *lock(&self.held_write) = Some((begun, may_go_on));
+        (has_begun, go_on)
     }
 
     pub fn cache_file(&self) -> PathBuf {
@@ -155,9 +170,11 @@ impl Simulation {
     /// Creates such engines.
     pub fn engines(&self) -> impl Fn() -> Engine + Send + Sync + use<> {
         let (state, clock) = (self.state.clone(), self.clock.clone());
+        let held_write = self.held_write.clone();
         let (user_data, cache_file) = (self.folder.path("user"), self.cache_file());
         move || {
             let (state, clock) = (state.clone(), clock.clone());
+            let held_write = held_write.clone();
             let open = move |_: &Game, access| {
                 let mut opened = lock(&state);
                 opened.opened.push(access);
@@ -165,6 +182,7 @@ impl Simulation {
                 opened.open_handles += 1;
                 Ok(Box::new(SimulatedProcess {
                     state: state.clone(),
+                    held_write: held_write.clone(),
                     access,
                 }) as Box<dyn Process>)
             };
@@ -182,6 +200,7 @@ impl Simulation {
         self.state().open_handles += 1;
         SimulatedProcess {
             state: self.state.clone(),
+            held_write: self.held_write.clone(),
             access: Access::Read,
         }
     }
@@ -201,10 +220,6 @@ impl Simulation {
     pub fn find_mod(&self) {
         fs::remove_file(self.folder.path("user/dlc_load.json")).unwrap();
     }
-}
-
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -357,6 +372,11 @@ impl State {
         self.put(address, &word.to_le_bytes());
     }
 
+    pub fn word(&mut self, address: u64) -> u64 {
+        let word = self.memory(address, 8).unwrap();
+        u64::from_le_bytes(word.try_into().unwrap())
+    }
+
     pub fn put_u32(&mut self, address: u64, value: u32) {
         self.put(address, &value.to_le_bytes());
     }
@@ -405,6 +425,7 @@ impl State {
 
 pub(crate) struct SimulatedProcess {
     state: Arc<Mutex<State>>,
+    held_write: Arc<Mutex<Option<HeldWrite>>>,
     access: Access,
 }
 
@@ -434,6 +455,11 @@ impl Process for SimulatedProcess {
             Access::Write,
             "the game was opened for reading only"
         );
+        let held = lock(&self.held_write).take();
+        if let Some((begun, may_go_on)) = held {
+            begun.send(()).unwrap();
+            let _ = may_go_on.recv();
+        }
         let mut state = lock(&self.state);
         state.writes.push((address, bytes.to_vec()));
         let is_broken = state.broken_writes > 0;

@@ -106,6 +106,12 @@ impl Test {
     pub fn can_be_seen(&mut self, key: &'static str) {
         self.rt.update(move |_, tx| tx.scroll_into_view(key));
         self.frames();
+        self.is_seen(key);
+    }
+
+    /// Whether this element is below the title bar in the smallest window.
+    #[track_caller]
+    pub fn is_seen(&self, key: &str) {
         let (_, y) = self.rt.find(key).expect("there is such an element");
         let visible = crate::ui::TITLE_BAR + 16.0..crate::MIN_SIZE.1 - 16.0;
         assert!(visible.contains(&y), "{key} is at {y}");

@@ -97,7 +97,13 @@ pub enum Popup {
     Menu(Menu),
     Filters,
     Sort,
-    Context { x: f32, y: f32, on: ContextTarget },
+    /// `from` is the key of the element whose menu it is.
+    Context {
+        x: f32,
+        y: f32,
+        on: ContextTarget,
+        from: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

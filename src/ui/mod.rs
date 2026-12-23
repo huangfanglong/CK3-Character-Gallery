@@ -26,7 +26,6 @@ use icons::{CHECK, icon};
 use theme::*;
 
 pub const TITLE_BAR: f32 = 36.0;
-const SHEET_RADIUS: f32 = 22.0;
 
 /// The sizes that depend on how large the window is.
 #[derive(Clone, Copy)]
@@ -102,7 +101,9 @@ pub fn view(s: &Gallery, cx: &mut Cx<Gallery>) -> El {
             Popup::Menu(menu) => chrome::menu(s, *menu),
             Popup::Filters => command_dock::filters(s),
             Popup::Sort => command_dock::sort_menu(s),
-            Popup::Context { x, y, on } => chrome::context_menu(s, *x, *y, on, &metrics),
+            Popup::Context { x, y, on, from } => {
+                chrome::context_menu(s, *x, *y, on, &metrics).focus_return(from.as_str())
+            }
         }))
         .children(s.dialog.as_ref().map(|dialog| {
             let sheet = match dialog {
@@ -178,7 +179,7 @@ pub fn sheet(width: f32, padding: f32) -> El {
     col()
         .w(width)
         .padding(padding)
-        .radius(SHEET_RADIUS)
+        .radius(22.0)
         .fill(rgba(0xf9f9fc, 0.98))
         .border(1.0, rgba(0xffffff, 0.88))
         .box_shadow(shadow(28.0, 90.0, rgba(0x221d34, 0.24)))
@@ -186,26 +187,36 @@ pub fn sheet(width: f32, padding: f32) -> El {
         .modal_tx(false, |s: &mut Gallery, tx| s.close_dialog(tx))
 }
 
-/// A dialog that can need more room than a small window has. It stays below the title bar and
-/// scrolls.
+/// A dialog that can need more room than a small window has. It stays below the title bar. The
+/// heading and the buttons at its foot are always there, and what is between them scrolls.
 pub fn tall_sheet(
     width: f32,
     padding: f32,
     metrics: &Metrics,
-    content: impl IntoIterator<Item = El>,
+    head: [El; 2],
+    body: impl IntoIterator<Item = El>,
+    foot: El,
 ) -> El {
     let page = col()
         .key("sheet")
         .w_full()
         .shrink()
         .min_h(0.0)
-        .padding(padding)
+        .px(padding)
         .scroll(ScrollSpec::default())
-        .children(content);
-    let page = widgets::slim_scroll_bar(page).clip_rounded(SHEET_RADIUS);
+        .scroll_edge_fade(16.0)
+        .children(body);
+    let head = col().w_full().px(padding).pt(padding).children(head);
+    let foot = col().w_full().px(padding).pb(padding).child(foot);
     sheet(width, 0.0)
-        .max_h(metrics.height - 2.0 * (TITLE_BAR + 8.0))
-        .child(page)
+        .max_h(tallest_sheet(metrics))
+        .child(head)
+        .child(widgets::slim_scroll_bar(page))
+        .child(foot)
+}
+
+pub fn tallest_sheet(metrics: &Metrics) -> f32 {
+    metrics.height - 2.0 * (TITLE_BAR + 8.0)
 }
 
 /// The surface of menus and panels.

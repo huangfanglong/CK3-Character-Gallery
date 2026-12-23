@@ -27,7 +27,9 @@ pub use rules::{
     MAX_NAME_LENGTH, MAX_PORTRAITS, automatic_character_name, note_tag_ranges, note_tags, shorten,
     text_length, unique_collection_name,
 };
-pub use settings::{CaptureFrame, DockPosition, DockPreferences, LiveLink, Settings};
+pub use settings::{
+    CaptureFrame, CaptureFrames, DockPosition, DockPreferences, LiveLink, Settings,
+};
 pub use store::{Opened, open, save};
 pub use time::now;
 pub use transfer::{

@@ -224,7 +224,7 @@ impl Gallery {
         if self.open == old {
             self.open = new.to_owned();
         }
-        self.dock_collection_renamed(old, new, tx);
+        self.dock_collection_renamed(old, new);
         let (old, new) = (old.to_owned(), new.to_owned());
         self.save(tx, move |s, saved, tx| {
             if saved {
@@ -239,7 +239,7 @@ impl Gallery {
             if s.open == new {
                 s.open = old.clone();
             }
-            s.dock_collection_renamed(&new, &old, tx);
+            s.dock_collection_renamed(&new, &old);
         });
         Ok(())
     }

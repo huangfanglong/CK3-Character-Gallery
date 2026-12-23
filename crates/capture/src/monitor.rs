@@ -258,14 +258,15 @@ fn executable(pid: u32) -> Option<String> {
     found.then(|| String::from_utf16_lossy(&path[..length as usize]))
 }
 
-/// The window without the invisible borders for resizing.
 /// The visible window with its title bar and borders, and the game's own picture in it.
 pub fn window_and_picture(hwnd: isize) -> Option<(Rect, Rect)> {
     let _pixels = PhysicalPixels::enter();
-    let client = Placement::of(hwnd as HWND)?.client;
-    Some((visible_frame(hwnd as HWND)?, client))
+    let hwnd = hwnd as HWND;
+    let Placement { window, client } = Placement::of(hwnd)?;
+    Some((visible_frame(hwnd).unwrap_or(window), client))
 }
 
+/// The window without the invisible borders for resizing.
 fn visible_frame(hwnd: HWND) -> Option<Rect> {
     let mut frame = RECT::default();
     let (data, size) = ((&raw mut frame).cast(), size_of::<RECT>() as u32);

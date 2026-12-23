@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 - The licenses of the app and of the libraries and fonts in it, under **Help -> Licenses**.
-- The menus in the title bar can be used with the arrow keys.
+- The menus in the title bar and those of a right click can be used with the arrow keys.
 
 ### Fixed
 - Live Game Link now finds mods whose folder is given relative to CK3's folder in Documents.
@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Your last change is no longer lost when Windows shuts down right after it.
 - Portraits taken from CK3 no longer contain a black picture when Windows delivers one for a moment.
 - Turning Live Game Link off while it writes DNA now says how that ended.
+- Import, Apply and Undo no longer wait for a long search of CK3, or fail because of it.
+- A game dock that you turned off no longer appears when its settings are in use at launch.
 - The README names the folder of your archive correctly.
 
 ### Removed

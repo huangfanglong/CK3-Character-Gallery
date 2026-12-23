@@ -31,7 +31,7 @@ Every save writes the whole archive. So a change has only failed if all later sa
 
 Everything else that touches files or the game runs through `Gallery::in_background`. Its result arrives in a closure on the UI thread, which has to expect that the user went on meanwhile: characters can be gone, collections renamed and dialogs closed. While a dialog is open, such a result must not change what is selected.
 
-After a failed start (`ArchiveState::Failed`) the gallery is empty while the file on disk is not. `Gallery::save` refuses to write until the archive is open. A settings file that another program holds is read again every second (`Gallery::poll_settings`), and nothing is saved over it before.
+After a failed start (`ArchiveState::Failed`) the gallery is empty while the file on disk is not. `Gallery::save` refuses to write until the archive is open. A settings file that another program holds is read again every second (`Gallery::poll_settings`), and nothing is saved over it before. The dock stays away until its settings are known, because the user may have turned it off.
 
 When Windows shuts down it ends the program right after the hook `on_quit` in `main.rs`, so that hook waits for the last save. Otherwise the window closes at once, and `on_quit_cleanup` waits behind the scenes.
 
@@ -79,13 +79,13 @@ Element keys such as `card-<id>` identify elements for animations, focus and the
 
 ## Taking portraits (`crates/capture`)
 
-- `grabber.rs` asks the game itself for its picture (`PrintWindow`), so neither the pointer nor windows in front of it are part of it. Windows sometimes delivers a black one instead, which is taken again.
+- `grabber.rs` asks the game itself for its picture (`PrintWindow`), so neither the pointer nor windows in front of it are part of it. Windows sometimes delivers a blank one instead, which is taken again.
 - `recorder.rs` takes 30 pictures a second, for at most 25 seconds. `loops.rs` compares them with the beginning until one fits. Without a match, the end fades into the beginning.
 - `encoder.rs` uses the H.264 encoder of Windows, `mp4.rs` writes the file. The colors are BT.709.
 - `monitor.rs` tells when CK3 comes to the front, moves or goes.
 - `cursor.rs` keeps the pointer from scrolling the game's map while it is on the dock at the edge of the screen.
 
-Version 3 and 4 recorded WebM. Windows reads the colors of those files by the wrong rules, which `src/ui/portrait.rs` corrects with a small shader. They also remembered the portrait frame in a picture of the whole window, which `frame_of_version_4` in `src/live.rs` converts.
+Version 3 and 4 recorded WebM. Windows reads the colors of those files by the wrong rules, which `src/ui/portrait.rs` corrects with a small shader. They also remembered the portrait frame in a picture of the whole window. Those frames are kept apart from new ones (`whole_window_frames`), and `frame_of_version_4` in `src/live.rs` converts them.
 
 ## Live Game Link (`crates/live-link`)
 
@@ -98,7 +98,11 @@ Version 3 and 4 recorded WebM. Windows reads the colors of those files by the wr
 
 `apply` writes only if the character still has the DNA that was read before. It reads the result back, and restores the old DNA if that does not match. Anything unexpected ends the request without writing.
 
-The dock allows one action at a time (`LinkWork` in `dock/link.rs`): a second Apply would take the DNA of the first one for the original. It stops waiting after 90 seconds, and `LiveLink::restart` goes on with a new thread. Turning the link off ends everything but a write that has begun, and the dock says how that ended.
+The dock allows one action at a time (`LinkWork` in `dock/link.rs`): a second Apply would take the DNA of the first one for the original. Turning the link off ends everything but a write that has begun, and the dock says how that ended.
+
+- An action ends the search that looks for the open character all the time, so it does not wait for it.
+- Every step before a write asks `Stop` (`process.rs`) whether the request has to end: the link was turned off, something newer goes first, or its 90 seconds are over. They begin when the thread begins with the request. A write never asks, so no time limit can cut it off.
+- A thread that has not asked for a minute is stuck in a call to Windows. `LiveLink::leave_stuck_thread` leaves it behind and goes on with a new one. The next write waits until a write that was left behind is over (`changes` in `engine.rs`).
 
 ## The dock
 

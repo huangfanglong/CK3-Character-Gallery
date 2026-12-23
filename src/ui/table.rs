@@ -112,7 +112,7 @@ pub fn character_row(s: &Gallery, place: Place, scale: f32) -> El {
             press(s, &pressed, tx);
         },
     )
-    .on_secondary_press(move |s: &mut Gallery, at, _| right_click(s, &clicked, at.x, at.y))
+    .on_secondary_press(move |s: &mut Gallery, at, tx| right_click(s, &clicked, at, tx))
     .child(avatar)
     .child(name)
     .child(tags)

@@ -426,7 +426,11 @@ pub fn dock_view(view: &DockView, cx: &mut Cx<DockView>) -> El {
                     message,
                     undo_until,
                 } => ("success", success(state, message, *undo_until, cx)),
-                Panel::Error { message, live } => ("error", error(state, message, *live)),
+                Panel::Error {
+                    message,
+                    live,
+                    again,
+                } => ("error", error(state, message, *live, *again)),
             };
             col()
                 .key("dock-body")
@@ -1195,17 +1199,18 @@ fn success(state: &DockState, message: &str, undo_until: i64, cx: &mut Cx<DockVi
         )
 }
 
-fn error(state: &DockState, message: &str, live: bool) -> El {
+fn error(state: &DockState, message: &str, live: bool, again: bool) -> El {
     let close: Press = if live {
         |view, tx| view.send(Command::CloseLinkError, tx)
     } else {
         |view, tx| view.send(Command::Close, tx)
     };
-    let again: Press = if live {
+    let repeat: Press = if live {
         |view, tx| view.send(Command::RetryLink, tx)
     } else {
         |view, tx| view.send(Command::Retry, tx)
     };
+    let repeat = again.then(|| dark_button("try-again", None, "Try again", !state.busy, repeat));
     body()
         .child(heading(
             Some("COULDN’T COMPLETE THAT"),
@@ -1218,13 +1223,7 @@ fn error(state: &DockState, message: &str, live: bool) -> El {
                 .gap(8.0)
                 .justify_end()
                 .child(light_button("dismiss", None, "Dismiss", true, close))
-                .child(dark_button(
-                    "try-again",
-                    None,
-                    "Try again",
-                    !state.busy,
-                    again,
-                )),
+                .children(repeat),
         )
 }
 

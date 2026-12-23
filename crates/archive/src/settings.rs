@@ -23,14 +23,19 @@ pub struct Settings {
     pub favorites: Vec<String>,
     /// Whether animated portraits only play while the pointer is on them.
     pub living_contact: bool,
-    /// The last frame for captures, for every size of the game's window.
-    pub capture_frames: BTreeMap<(u32, u32), CaptureFrame>,
+    /// The last frame for captures, for every size of the game's own picture.
+    pub capture_frames: CaptureFrames,
+    /// The frames of version 4, which belong to a picture of the whole window with its title bar.
+    pub whole_window_frames: CaptureFrames,
     /// How long a recording may continue to find a smooth loop, from 1 to 25.
     pub loop_search_seconds: u32,
 }
 
-/// A square in the game's window. The center is relative to its width and height, the size to
-/// the shorter of the two.
+/// Keyed by the width and height of the picture they belong to.
+pub type CaptureFrames = BTreeMap<(u32, u32), CaptureFrame>;
+
+/// A square in a picture. The center is relative to its width and height, the size to the shorter
+/// of the two.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CaptureFrame {
     pub center_x: f64,
@@ -44,6 +49,7 @@ impl Default for Settings {
             favorites: Vec::new(),
             living_contact: false,
             capture_frames: BTreeMap::new(),
+            whole_window_frames: BTreeMap::new(),
             loop_search_seconds: DEFAULT_LOOP_SEARCH_SECONDS,
         }
     }
@@ -69,17 +75,15 @@ impl Settings {
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<(), String> {
-        let frames: Map<String, Value> = self
-            .capture_frames
-            .iter()
-            .map(|((width, height), frame)| (format!("{width}x{height}"), frame.to_json()))
-            .collect();
-        let content = json!({
+        let mut content = json!({
             "favorites": self.favorites,
             "livingContact": self.living_contact,
-            "captureFrames": frames,
+            "captureFrames": frames_to_json(&self.capture_frames),
             "loopSearchSeconds": self.loop_search_seconds.clamp(1, MAX_LOOP_SEARCH_SECONDS),
         });
+        if !self.whole_window_frames.is_empty() {
+            content["wholeWindowFrames"] = frames_to_json(&self.whole_window_frames);
+        }
         write_settings(data_dir, GALLERY_FILE, &content)
     }
 
@@ -90,7 +94,6 @@ impl Settings {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str);
-        let frames = value["captureFrames"].as_object().into_iter().flatten();
         let seconds = value["loopSearchSeconds"]
             .as_f64()
             .filter(|seconds| *seconds >= 1.0);
@@ -100,13 +103,8 @@ impl Settings {
                 .map(str::to_owned)
                 .collect(),
             living_contact: value["livingContact"] == true,
-            capture_frames: frames
-                .filter_map(|(size, frame)| {
-                    let (width, height) = size.split_once('x')?;
-                    let size = (width.parse().ok()?, height.parse().ok()?);
-                    Some((size, CaptureFrame::from_json(frame)?))
-                })
-                .collect(),
+            capture_frames: frames_from_json(&value["captureFrames"]),
+            whole_window_frames: frames_from_json(&value["wholeWindowFrames"]),
             loop_search_seconds: seconds.map_or(DEFAULT_LOOP_SEARCH_SECONDS, |seconds| {
                 (seconds as u32).min(MAX_LOOP_SEARCH_SECONDS)
             }),
@@ -120,7 +118,7 @@ impl Settings {
         let fields: Map<String, Value> = [
             ("favorites", "ck3-favorites"),
             ("livingContact", "ck3-living-contact"),
-            ("captureFrames", "ck3-live-capture-crops-v1"),
+            ("wholeWindowFrames", "ck3-live-capture-crops-v1"),
             (
                 "loopSearchSeconds",
                 "ck3-live-capture-loop-search-seconds-v1",
@@ -133,6 +131,23 @@ impl Settings {
         .collect();
         (!fields.is_empty()).then(|| Self::from_json(&fields.into()))
     }
+}
+
+fn frames_from_json(value: &Value) -> CaptureFrames {
+    let frames = value.as_object().into_iter().flatten();
+    let frame = |(size, frame): (&String, &Value)| {
+        let (width, height) = size.split_once('x')?;
+        let size = (width.parse().ok()?, height.parse().ok()?);
+        Some((size, CaptureFrame::from_json(frame)?))
+    };
+    frames.filter_map(frame).collect()
+}
+
+fn frames_to_json(frames: &CaptureFrames) -> Value {
+    let frame = |((width, height), frame): (&(u32, u32), &CaptureFrame)| {
+        (format!("{width}x{height}"), frame.to_json())
+    };
+    Value::Object(frames.iter().map(frame).collect())
 }
 
 impl CaptureFrame {

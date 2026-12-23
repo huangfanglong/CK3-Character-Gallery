@@ -3,9 +3,9 @@
 use std::collections::BTreeSet;
 
 use archive::{Character, Collection, SortMode};
-use rune::Tx;
+use rune::{PointerPress, Tx};
 
-use super::{Focus, Gallery, Popup, QuickTab, TitleField};
+use super::{ContextTarget, Focus, Gallery, Popup, QuickTab, TitleField};
 use crate::windows::compare_names;
 
 /// Where a character is: the collection and the position in it.
@@ -343,5 +343,24 @@ impl Gallery {
             self.popup = Some(popup);
             tx.focus(first, tx.by_keys());
         }
+    }
+
+    /// Opens the menu of a right click or of the Menu key on the element `from`.
+    pub fn open_context_menu(
+        &mut self,
+        on: ContextTarget,
+        from: String,
+        at: PointerPress,
+        tx: &mut Tx,
+    ) {
+        let first = match on {
+            ContextTarget::Collection(_) => "context-rename",
+            ContextTarget::Collections => "context-delete",
+            ContextTarget::Characters => "context-transfer",
+            ContextTarget::Character(_) => "context-manage",
+        };
+        let (x, y) = (at.x, at.y);
+        self.popup = Some(Popup::Context { x, y, on, from });
+        tx.focus(first, tx.by_keys());
     }
 }

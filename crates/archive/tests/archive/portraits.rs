@@ -56,10 +56,17 @@ fn a_picture_file_is_copied_as_it_is() {
     assert_eq!(copy.extension().unwrap(), "jpeg");
     assert_eq!(fs::read(copy).unwrap(), b"picture");
 
+    // A name can end with a dot, but only in a path that Windows takes literally.
+    let nameless = fs::canonicalize(&*folder).unwrap().join("portrait.");
+    fs::write(&nameless, b"picture").unwrap();
+    let copy = copy_portrait(&folder, "a", &nameless).unwrap();
+    assert_eq!(copy.extension().unwrap(), "png");
+    fs::remove_file(nameless).unwrap();
+
     let missing = folder.join("missing.png");
     let error = copy_portrait(&folder, "a", &missing).unwrap_err();
     assert!(error.contains("missing.png"), "{error}");
-    assert_eq!(names_in(&folder.join("images").join("a")).len(), 1);
+    assert_eq!(names_in(&folder.join("images").join("a")).len(), 2);
 }
 
 #[test]

@@ -544,22 +544,112 @@ fn nothing_is_written_after_the_link_was_turned_off() {
     assert!(!test.s().dock.shown.busy);
 }
 
+/// Whether the dock offers to try again what failed.
+fn offers_another_try(test: &Test) -> bool {
+    matches!(panel(test), Panel::Error { again: true, .. })
+}
+
 #[test]
-fn the_dock_gives_up_on_a_game_that_does_not_answer() {
+fn the_dock_does_not_wait_forever_for_the_clipboard() {
+    let mut test = playing();
+    test.rt.update(|s, tx| s.toggle_live_link(tx));
+    test.rt.update(|s, tx| s.dock_command(Command::Apply, tx));
+    test.rt.frame(9.0);
+    assert!(test.s().dock.shown.busy);
+    test.rt.frame(1.1);
+    fails(
+        &mut test,
+        "The clipboard did not answer in time. No DNA was written.",
+    );
+    assert!(!test.s().dock.shown.busy && offers_another_try(&test));
+
+    /* This answers the first request, which is too late, and the one of the second try. */
+    send(&mut test, Command::RetryLink);
+    test.clipboard(&ClipboardContent::new(dna()));
+    test.rt.frame(60.0);
+    assert!(test.s().dock.shown.busy, "the link itself limits its time");
+}
+
+#[test]
+fn an_action_that_got_stuck_is_given_up() {
     let mut test = playing();
     test.rt.update(|s, tx| s.toggle_live_link(tx));
     let session = start_apply(&mut test);
-    test.rt.frame(80.0);
-    assert!(test.s().dock.shown.busy);
-    test.rt.frame(11.0);
-    fails(&mut test, "the final DNA state is unconfirmed");
-    assert!(!test.s().dock.shown.busy);
+    test.rt.update(|s, _| {
+        s.dock.target = Some(aella());
+        s.link_got_stuck("The final DNA state is unconfirmed.");
+    });
+    fails(&mut test, "unconfirmed");
+    assert!(!test.s().dock.shown.busy && offers_another_try(&test));
+    assert_eq!(test.s().dock.target, None, "nobody knows who is open now");
     test.rt
         .update(move |s, _| s.dna_applied(session, Ok(applied())));
     assert_eq!(test.s().dock.applied, None, "that is too late");
+    send(&mut test, Command::CloseLinkError);
 
+    /* Nobody asked for the search, so nobody has to hear about it. */
+    test.rt.update(|s, _| {
+        s.dock.detecting = true;
+        s.link_got_stuck("CK3 did not respond in time.");
+    });
+    assert_eq!(panel(&test), Panel::Compact);
+    assert!(!test.s().dock.detecting);
+}
+
+#[test]
+fn undo_is_only_offered_again_while_it_can_work() {
+    let mut test = playing();
+    test.rt.update(|s, tx| s.toggle_live_link(tx));
+    let start_undo = |test: &mut Test| {
+        test.rt.update(|s, tx| {
+            s.dock.applied = Some(Applied {
+                id: 1,
+                name: "Aella".into(),
+                undo_until: archive::now() + 18_000,
+            });
+            s.dock_command(Command::UndoApply, tx);
+        });
+        assert!(test.s().dock.shown.busy);
+        test.s().dock.link_session
+    };
+    let session = start_undo(&mut test);
+    test.rt
+        .update(move |s, _| s.dna_restored(session, Err("The character window is closed.".into())));
+    assert!(offers_another_try(&test));
+    test.rt.state.dock.applied.as_mut().unwrap().undo_until = 0;
     send(&mut test, Command::RetryLink);
-    assert_eq!(test.rt.take_clipboard_read_requests().len(), 1);
+    fails(&mut test, "expired");
+    assert!(!offers_another_try(&test));
+    send(&mut test, Command::CloseLinkError);
+
+    start_undo(&mut test);
+    test.rt.update(|s, _| s.link_got_stuck("Unconfirmed."));
+    assert!(!offers_another_try(&test), "the new thread cannot undo it");
+}
+
+#[test]
+fn a_search_that_an_action_ended_says_nothing_about_the_character() {
+    let mut test = playing();
+    test.rt.update(|s, tx| s.toggle_live_link(tx));
+    test.rt.state.dock.detecting = true;
+    let session = test.s().dock.link_session;
+    test.rt
+        .update(move |s, _| s.target_found(session, 1, Ok(aella())));
+    let shown = |test: &Test| test.s().dock.shown.link.as_ref().unwrap().target.clone();
+    assert_eq!(shown(&test).unwrap(), "Aella");
+
+    test.rt.state.dock.detecting = true;
+    test.rt.update(|s, tx| s.dock_command(Command::Import, tx));
+    test.rt
+        .update(move |s, _| s.target_found(session, 1, Err("An action goes first.".into())));
+    assert!(!test.s().dock.detecting);
+    assert_eq!(shown(&test).unwrap(), "Aella");
+
+    test.rt.update(move |s, _| {
+        s.dock.link_work = None;
+        s.target_found(session, 1, Err("CK3 did not respond in time.".into()));
+    });
+    assert_eq!(shown(&test), None, "a search that took too long does");
 }
 
 #[test]
@@ -605,7 +695,8 @@ fn settings_that_were_in_use_at_the_start_are_taken_over_later() {
         }
     })
     .opened();
-    assert!(test.s().dock.is_enabled() && !test.s().dock.link_enabled());
+    assert!(!test.s().dock.has_settings(), "the dock stays away");
+    assert!(!test.s().dock.link_enabled());
     assert!(!test.s().is_favorite("m"));
     assert!(
         test.s().dialog.is_none(),
@@ -618,7 +709,7 @@ fn settings_that_were_in_use_at_the_start_are_taken_over_later() {
 }
 
 #[test]
-fn the_question_about_the_link_is_asked_as_soon_as_the_settings_can_be_read() {
+fn the_question_about_the_link_waits_for_the_settings_and_for_other_dialogs() {
     let mut holder = None;
     let mut test = Test::unopened(|data_dir| {
         archive::save(data_dir, &court()).unwrap();
@@ -627,10 +718,14 @@ fn the_question_about_the_link_is_asked_as_soon_as_the_settings_can_be_read() {
     })
     .opened();
     assert!(test.s().dialog.is_none());
+    test.ctrl('n');
     drop(holder);
-    test.until("the question is asked", |s| {
-        matches!(s.dialog, Some(Dialog::LiveLinkConsent))
-    });
+    test.until("the settings are read", |s| s.dock.has_settings());
+    assert!(matches!(test.s().dialog, Some(Dialog::NewCharacter { .. })));
+    test.press(Key::Escape);
+    assert!(matches!(test.s().dialog, Some(Dialog::LiveLinkConsent)));
+    test.click("live-link-decline");
+    assert!(test.s().dialog.is_none(), "it is asked only once");
 }
 
 #[test]

@@ -2,9 +2,7 @@
 //! gallery's capture window and the dock over the game share this, and only one of them can
 //! take a portrait at a time.
 
-use std::collections::BTreeMap;
-
-use archive::CaptureFrame;
+use archive::{CaptureFrame, CaptureFrames};
 use capture::geometry::{Crop, Normalized, Rect, Size};
 use capture::settings::MAX_DURATION;
 use capture::{Event, Grabber, Preview, Recorder, Shown};
@@ -75,9 +73,6 @@ impl LiveCapture {
     }
 }
 
-/// The saved frames, for every size of a picture.
-type SavedFrames = BTreeMap<(u32, u32), CaptureFrame>;
-
 fn restored(frame: &CaptureFrame, picture: Size) -> Option<Crop> {
     let CaptureFrame {
         center_x,
@@ -95,7 +90,7 @@ fn restored(frame: &CaptureFrame, picture: Size) -> Option<Crop> {
 /// Version 4 remembered the frame in a picture of the whole window, with its title bar and
 /// borders. On a display with a larger `scale`, that picture could be smaller than the window.
 fn frame_of_version_4(
-    frames: &SavedFrames,
+    frames: &CaptureFrames,
     window: Rect,
     client: Rect,
     scale: f64,
@@ -124,13 +119,15 @@ fn frame_of_version_4(
 
 impl Gallery {
     fn saved_crop(&self, hwnd: isize, picture: Size) -> Crop {
-        let frames = &self.settings.capture_frames;
-        let saved = frames.get(&(picture.width, picture.height));
+        let settings = &self.settings;
+        let saved = settings
+            .capture_frames
+            .get(&(picture.width, picture.height));
         let saved = saved.and_then(|frame| restored(frame, picture));
         let older = || {
             let (window, client) = capture::window_and_picture(hwnd)?;
             let scale = display_of(hwnd).map_or(1.0, |display| display.scale);
-            frame_of_version_4(frames, window, client, scale)
+            frame_of_version_4(&settings.whole_window_frames, window, client, scale)
         };
         saved.or_else(older).unwrap_or(Crop::largest(picture))
     }
@@ -494,7 +491,7 @@ mod tests {
             size: 466,
         };
         let find = |key, scale| {
-            let frames = SavedFrames::from([(key, frame)]);
+            let frames = CaptureFrames::from([(key, frame)]);
             frame_of_version_4(&frames, window, client, scale)
         };
         assert_eq!(find((1602, 932), 1.0), Some(expected));
@@ -511,7 +508,7 @@ mod tests {
             center_y: 0.25,
             ..frame
         };
-        let frames = SavedFrames::from([((1602, 932), at_the_top)]);
+        let frames = CaptureFrames::from([((1602, 932), at_the_top)]);
         let crop = frame_of_version_4(&frames, window, client, 1.0).unwrap();
         assert_eq!((crop.y, crop.size), (0, 466), "it stays in the picture");
     }

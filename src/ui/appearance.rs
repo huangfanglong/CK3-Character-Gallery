@@ -80,8 +80,8 @@ pub fn view(s: &Gallery, edited: &Appearance, metrics: &Metrics) -> El {
             &CHECK,
             |s, tx| s.save_appearance(tx),
         ));
-    let content = [corner_close(), title, preview, fields, foot];
-    tall_sheet(660.0, 28.0, metrics, content)
+    let head = [corner_close(), title];
+    tall_sheet(660.0, 28.0, metrics, head, [preview, fields], foot)
 }
 
 fn field(edited: &Appearance, field: ColorField) -> El {
@@ -225,10 +225,18 @@ fn mixer(edited: &Appearance, [hue, saturation, value]: [f32; 3]) -> El {
             .inert()
     };
     let across = std::f32::consts::FRAC_PI_2;
+    let percent = |share: f32| (share * 100.0).round();
     let plane = el()
         .key("mix-plane")
-        .role("group")
+        .role("slider")
+        .role_description_static("2D slider")
         .label("Saturation and brightness")
+        .range_value(percent(saturation).into(), 0.0, 100.0)
+        .a11y_value(format!(
+            "Saturation {}%, brightness {}%",
+            percent(saturation),
+            percent(value)
+        ))
         .size(WIDTH, HEIGHT)
         .radius(10.0)
         .linear_gradient(across, [(0.0, Color::WHITE), (1.0, pure)])

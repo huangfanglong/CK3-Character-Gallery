@@ -8,7 +8,7 @@ use super::icons::*;
 use super::theme::*;
 use super::widgets::{divider, icon_button, new_record, pressable, slim_scroll_bar};
 use super::{Metrics, chrome};
-use crate::gallery::{ContextTarget, Dialog, Focus, Gallery, Popup, Reorder};
+use crate::gallery::{ContextTarget, Dialog, Focus, Gallery, Reorder};
 
 /// The width in the smallest window, where not every hint has room.
 const SMALLEST: f32 = 205.0;
@@ -418,11 +418,7 @@ fn collection(s: &Gallery, index: usize, draggable: bool) -> El {
             s.focus = Focus::Collection;
             ContextTarget::Collection(clicked.clone())
         };
-        s.popup = Some(Popup::Context {
-            x: at.x,
-            y: at.y,
-            on,
-        });
+        s.open_context_menu(on, format!("collection-{clicked}"), at, tx);
     })
     .opacity(if dragged { 0.68 } else { 1.0 });
     let item = if picked {

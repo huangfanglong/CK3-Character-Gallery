@@ -6,7 +6,7 @@ use super::dialogs::{corner_close, intro};
 use super::icons::CHECK;
 use super::theme::*;
 use super::widgets::{outline_button, primary_button_with};
-use super::{Metrics, tall_sheet};
+use super::{Metrics, tall_sheet, tallest_sheet};
 use crate::gallery::{CropSession, Dialog, Gallery, STAGE};
 
 fn change(s: &mut Gallery, change: impl FnOnce(&mut CropSession)) {
@@ -26,28 +26,34 @@ pub fn thirds(width: f32, height: f32, color: rune::Color) -> Vec<El> {
     ]
 }
 
+/// How much room the dialog needs besides its square.
+const REST: f32 = 272.0;
+
 pub fn view(session: &CropSession, metrics: &Metrics) -> El {
+    /* In a small window the square is smaller, so that the slider below it is in view as well. */
+    let side = (tallest_sheet(metrics) - REST).clamp(240.0, STAGE);
+    let scale = side / STAGE;
     let (width, height) = session.shown_size();
     let picture = el()
         .key("crop-picture")
-        .absolute(session.offset[0], session.offset[1])
-        .size(width, height)
+        .absolute(session.offset[0] * scale, session.offset[1] * scale)
+        .size(width * scale, height * scale)
         .pixels_fit(&session.preview, SurfaceFit::Fill)
         .role("image")
         .label("Portrait crop preview");
     let stage = el()
         .key("crop-stage")
-        .size(STAGE, STAGE)
+        .size(side, side)
         .clip_soft(0.0)
         .fill(rgb(0x0b0e0c))
         .cursor(rune::Cursor::Grab)
-        .on_drag(|s: &mut Gallery, drag, tx| {
+        .on_drag(move |s: &mut Gallery, drag, tx| {
             tx.instant();
             match drag.phase {
                 DragPhase::Down => change(s, CropSession::grab),
                 _ => {
                     let (dx, dy) = (drag.x - drag.start_x, drag.y - drag.start_y);
-                    change(s, |session| session.drag(dx, dy));
+                    change(s, |session| session.drag(dx / scale, dy / scale));
                 }
             }
         })
@@ -62,7 +68,7 @@ pub fn view(session: &CropSession, metrics: &Metrics) -> El {
             true
         })
         .child(picture)
-        .children(thirds(STAGE, STAGE, rgba(0xefe5d2, 0.28)))
+        .children(thirds(side, side, rgba(0xefe5d2, 0.28)))
         .child(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .border(2.0, rgba(0x9a8deb, 0.85))
@@ -96,7 +102,6 @@ pub fn view(session: &CropSession, metrics: &Metrics) -> El {
         .opacity(if saving { 0.42 } else { 1.0 });
     let foot = row()
         .w(STAGE)
-        .mt(12.0)
         .gap(8.0)
         .items_center()
         .child(small(session.output()).grow(1.0))
@@ -113,11 +118,12 @@ pub fn view(session: &CropSession, metrics: &Metrics) -> El {
     let work = col()
         .w_full()
         .mt(23.0)
+        .mb(12.0)
         .items_center()
         .child(stage)
-        .child(controls)
-        .child(foot);
-    tall_sheet(620.0, 24.0, metrics, [corner_close(), title, work])
+        .child(controls);
+    let foot = row().w_full().justify_center().child(foot);
+    tall_sheet(620.0, 24.0, metrics, [corner_close(), title], [work], foot)
 }
 
 fn slider(zoom: f32) -> El {

@@ -26,7 +26,7 @@ const GONE: &str = "The CK3 capture window is no longer available.";
 pub(crate) const CHANGED: &str = "CK3 capture resolution changed.";
 pub(crate) const NO_PICTURE: &str = "The detected CK3 window cannot be captured. Use windowed or borderless mode and keep it visible.";
 
-/// How often a black picture is taken again, and the pause before that.
+/// How often a blank picture is taken again, and the pause before that.
 const RETRIES: usize = 4;
 const RETRY_PAUSE: Duration = Duration::from_millis(5);
 
@@ -85,8 +85,8 @@ pub struct Grabber {
     client: Size,
     drawn: Option<Canvas>,
     scaled: Option<Canvas>,
-    /// The last picture was black, also after all the retries.
-    stays_black: bool,
+    /// The last picture was blank, also after all the retries.
+    stays_blank: bool,
 }
 
 impl Grabber {
@@ -103,7 +103,7 @@ impl Grabber {
             client,
             drawn: None,
             scaled: None,
-            stays_black: false,
+            stays_blank: false,
         })
     }
 
@@ -130,9 +130,9 @@ impl Grabber {
 
     /// Takes a picture of the frame, or of everything, and scales it to the given size.
     pub fn grab(&mut self, crop: Option<Crop>, width: u32, height: u32) -> Result<Frame, String> {
-        let mut stays_black = self.stays_black;
-        let frame = take_until_visible(&mut stays_black, || self.take(crop, width, height))?;
-        self.stays_black = stays_black;
+        let mut stays_blank = self.stays_blank;
+        let frame = take_until_visible(&mut stays_blank, || self.take(crop, width, height))?;
+        self.stays_blank = stays_blank;
         Ok(frame)
     }
 
@@ -192,26 +192,26 @@ impl Grabber {
     }
 }
 
-/// Now and then Windows has nothing of the game yet and draws it black without an error, above all
-/// soon after its window was opened. The next picture is usually right. If the game really is
-/// black, only the first of its pictures takes longer.
+/// Now and then Windows has nothing of the game yet and fills its picture with black without an
+/// error, above all soon after its window was opened. The next picture is usually right. If the game
+/// really has only one color, just the first of its pictures takes longer.
 fn take_until_visible(
-    stays_black: &mut bool,
+    stays_blank: &mut bool,
     mut take: impl FnMut() -> Result<Frame, String>,
 ) -> Result<Frame, String> {
-    let is_black = |frame: &Frame| {
+    let is_blank = |frame: &Frame| {
         let (pixels, _) = frame.pixels.as_chunks::<4>();
-        pixels.iter().all(|pixel| pixel[..3] == [0; 3])
+        pixels.iter().all(|pixel| *pixel == pixels[0])
     };
     let mut frame = take()?;
     for _ in 0..RETRIES {
-        if *stays_black || !is_black(&frame) {
+        if *stays_blank || !is_blank(&frame) {
             break;
         }
         thread::sleep(RETRY_PAUSE);
         frame = take()?;
     }
-    *stays_black = is_black(&frame);
+    *stays_blank = is_blank(&frame);
     Ok(frame)
 }
 
@@ -357,37 +357,36 @@ mod tests {
         grabber.grab(Some(Crop { x, y, size }), 450, 450)
     }
 
-    /// Takes pictures of these brightnesses until one is good enough. Returns it, and how many
-    /// were taken.
-    fn take(stays_black: &mut bool, levels: &[u8]) -> (u8, usize) {
+    /// Takes pictures of two pixels with these brightnesses until one is good enough. Returns how
+    /// many were taken.
+    fn take(stays_blank: &mut bool, pictures: &[[u8; 2]]) -> usize {
         let mut taken = 0;
-        let frame = take_until_visible(stays_black, || {
-            let level = levels[taken];
+        let frame = take_until_visible(stays_blank, || {
+            let [left, right] = pictures[taken];
             taken += 1;
             Ok(Frame {
                 width: 2,
                 height: 1,
-                pixels: vec![0, 0, 0, 255, 0, 0, level, 255],
+                pixels: vec![left, left, left, 255, right, right, right, 255],
             })
         });
-        (frame.unwrap().pixels[6], taken)
+        let pixels = frame.unwrap().pixels;
+        assert_eq!([pixels[0], pixels[4]], pictures[taken - 1], "the last one");
+        taken
     }
 
     #[test]
-    fn a_black_picture_is_taken_again() {
-        let mut stays_black = false;
-        assert_eq!(take(&mut stays_black, &[7]), (7, 1));
-        assert_eq!(take(&mut stays_black, &[0, 0, 9]), (9, 3));
-        assert!(!stays_black);
-        assert_eq!(take(&mut stays_black, &[0; 5]), (0, 5));
-        assert_eq!(
-            take(&mut stays_black, &[0]),
-            (0, 1),
-            "the game really is black"
-        );
-        assert_eq!(take(&mut stays_black, &[3]), (3, 1));
-        assert_eq!(take(&mut stays_black, &[0, 4]), (4, 2));
-        let gone = take_until_visible(&mut stays_black, || Err(GONE.into()));
+    fn a_blank_picture_is_taken_again() {
+        let mut stays_blank = false;
+        assert_eq!(take(&mut stays_blank, &[[0, 7]]), 1);
+        assert_eq!(take(&mut stays_blank, &[[0, 0], [255, 255], [0, 9]]), 3);
+        assert!(!stays_blank);
+        assert_eq!(take(&mut stays_blank, &[[0, 0]; 5]), 5);
+        let once = take(&mut stays_blank, &[[0, 0]]);
+        assert_eq!(once, 1, "the game really is black");
+        assert_eq!(take(&mut stays_blank, &[[3, 0]]), 1);
+        assert_eq!(take(&mut stays_blank, &[[0, 0], [0, 4]]), 2);
+        let gone = take_until_visible(&mut stays_blank, || Err(GONE.into()));
         assert_eq!(gone.unwrap_err(), GONE);
     }
 

@@ -48,8 +48,9 @@ pub fn copy_portrait(
     character_id: &str,
     source: &Path,
 ) -> Result<PathBuf, String> {
-    let extension = source.extension().unwrap_or("png".as_ref());
-    let extension = extension.to_string_lossy().to_lowercase();
+    let extension = source.extension().filter(|extension| !extension.is_empty());
+    let extension = extension.unwrap_or("png".as_ref()).to_string_lossy();
+    let extension = extension.to_lowercase();
     let mut picture = File::open(source).map_err(file_error(source))?;
     let copy = |file: &mut File| io::copy(&mut picture, file).map(drop);
     create_portrait(data_dir, character_id, &extension, copy)

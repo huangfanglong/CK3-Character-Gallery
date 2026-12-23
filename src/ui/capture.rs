@@ -86,17 +86,14 @@ pub fn view(s: &Gallery, window: &CaptureWindow, metrics: &Metrics, cx: &mut Cx<
         &format!("Capture {name}"),
         Some(copy.into()),
     );
-    let content = [
-        close,
-        title,
+    let body = [
         el().h(23.0),
         hotkey_row(window, live.is_some()),
         seconds_row(window, busy),
         el().h(14.0),
         content,
-        foot,
     ];
-    tall_sheet(980.0, 24.0, metrics, content)
+    tall_sheet(980.0, 24.0, metrics, [close, title], body, foot)
 }
 
 fn small(words: &str) -> El {

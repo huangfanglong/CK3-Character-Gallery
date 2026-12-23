@@ -4,19 +4,30 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::engine::Engine;
 use crate::error::{Error, Result};
+use crate::process::{Stop, TOO_LATE, lock};
 use crate::{Applied, Game, Import, Target};
 
 const TURNED_OFF: &str = "Live Game Link is turned off.";
 const READ_INTERRUPTED: &str =
     "Live Game Link was interrupted before the action completed. Retry the live-game action.";
 const WRITE_INTERRUPTED: &str = "Live Game Link was interrupted during a write. Check the character in CK3 before saving; the final DNA state is unconfirmed.";
+const WRITE_UNCONFIRMED: &str = "CK3 stopped responding during a write. Check the character in CK3 before saving; the final DNA state is unconfirmed.";
 const MAX_MESSAGE: usize = 600;
+
+/// How long a request may take once it has begun. Only the first search for the open character can
+/// take minutes, in a large game.
+const LIMIT: Duration = Duration::from_secs(90);
+const SEARCH_LIMIT: Duration = Duration::from_secs(600);
+
+/// A request that has not even looked for its end for so long is stuck in a call to Windows. The
+/// longest work in between takes seconds.
+const SILENCE: Duration = Duration::from_secs(60);
 
 /// How long dropping the link waits for a change of DNA that has begun.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -28,33 +39,52 @@ type CreateEngine = Arc<dyn Fn() -> Engine + Send + Sync>;
 /// it is turned on.
 ///
 /// One thread carries out all requests strictly in the order in which they were made. Each request
-/// calls its `reply` exactly once and on that thread. An error is a message for the user.
+/// calls its `reply` exactly once and on that thread. An error is a message for the user. A request
+/// ends with one if it takes too long, but never while it changes DNA.
 ///
 /// Dropping the link turns it off and waits for the thread, but not longer than ten seconds. This is
 /// quick unless a change of DNA has begun, which is always finished and checked first. So drop it
 /// before the app exits, and never let a reply wait for the thread that drops it.
 pub struct LiveLink {
     /// Raised to end the requests that were made while the link was on. `None` while it is off.
-    stop: Mutex<Option<Arc<AtomicBool>>>,
+    turned_off: Mutex<Option<Arc<AtomicBool>>>,
+    /// Raised to end the last search for the open character.
+    gives_way: Mutex<Arc<AtomicBool>>,
     create_engine: CreateEngine,
-    /// Without this, the worker ends after the last request.
-    jobs: Option<Sender<Job>>,
-    worker: JoinHandle<()>,
+    /// Locked while the game is changed, also by a thread that was left behind.
+    changes: Arc<Mutex<()>>,
+    worker: Worker,
+    limit: Duration,
+    search_limit: Duration,
+    silence: Duration,
     patience: Duration,
 }
 
-fn start_worker(create_engine: CreateEngine) -> (Option<Sender<Job>>, JoinHandle<()>) {
-    let (jobs, received) = channel::<Job>();
-    let work = move || {
-        let mut engine = create_engine();
-        for job in received {
-            job(&mut engine);
+struct Worker {
+    /// Without this, the thread ends after the last request.
+    jobs: Option<Sender<Job>>,
+    thread: JoinHandle<()>,
+    /// When the request it works on asked last whether it has to end.
+    asked: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Worker {
+    fn start(create_engine: CreateEngine, changes: Arc<Mutex<()>>) -> Self {
+        let (jobs, received) = channel::<Job>();
+        let work = move || {
+            let mut engine = create_engine();
+            engine.changes = changes;
+            for job in received {
+                job(&mut engine);
+            }
+        };
+        let thread = thread::Builder::new().name("live-link".to_owned());
+        Self {
+            jobs: Some(jobs),
+            thread: thread.spawn(work).expect("Windows can start a thread"),
+            asked: Arc::default(),
         }
-    };
-    let worker = thread::Builder::new()
-        .name("live-link".to_owned())
-        .spawn(work);
-    (Some(jobs), worker.expect("Windows can start a thread"))
+    }
 }
 
 impl LiveLink {
@@ -65,34 +95,57 @@ impl LiveLink {
 
     fn start(create_engine: impl Fn() -> Engine + Send + Sync + 'static) -> Self {
         let create_engine: CreateEngine = Arc::new(create_engine);
-        let (jobs, worker) = start_worker(create_engine.clone());
+        let changes = Arc::default();
         Self {
-            stop: Mutex::default(),
+            worker: Worker::start(create_engine.clone(), Arc::clone(&changes)),
+            turned_off: Mutex::default(),
+            gives_way: Mutex::default(),
             create_engine,
-            jobs,
-            worker,
+            changes,
+            limit: LIMIT,
+            search_limit: SEARCH_LIMIT,
+            silence: SILENCE,
             patience: PATIENCE,
         }
     }
 
-    /// Goes on with a new thread, for when the game does not let the old one go on. Requests that
-    /// are not answered yet end like after turning the link off, whenever that is possible.
-    pub fn restart(&mut self) {
-        let was_on = self.stop().is_some();
+    /// Goes on with a new thread if the old one is stuck, because a call to Windows does not come
+    /// back from the game. Call this about once a second while an answer is missing.
+    ///
+    /// Requests that were not answered yet are answered late or never. The result is what the user
+    /// has to know about the one that got stuck. If it was changing DNA, the next change waits until
+    /// that is over.
+    pub fn leave_stuck_thread(&mut self) -> Option<&'static str> {
+        let is_stuck = lock(&self.worker.asked).is_some_and(|asked| asked.elapsed() > self.silence);
+        if !is_stuck {
+            return None;
+        }
+        let was_on = lock(&self.turned_off).is_some();
         self.set_enabled(false);
-        (self.jobs, self.worker) = start_worker(self.create_engine.clone());
+        // From here on the old thread begins no change any more.
+        let is_changing = self.is_changing();
+        self.worker = Worker::start(self.create_engine.clone(), self.changes.clone());
         self.set_enabled(was_on);
+        Some(if is_changing {
+            WRITE_UNCONFIRMED
+        } else {
+            TOO_LATE
+        })
+    }
+
+    fn is_changing(&self) -> bool {
+        matches!(self.changes.try_lock(), Err(TryLockError::WouldBlock))
     }
 
     /// Turns the link on or off. Turning it off ends a running search soon, answers every waiting
     /// request with an error, and forgets the game and what could be undone. Only a change of DNA
     /// that has already begun is still finished and answered with its real result.
     pub fn set_enabled(&self, enabled: bool) {
-        let mut stop = self.stop();
+        let mut turned_off = lock(&self.turned_off);
         if enabled {
-            stop.get_or_insert_default();
-        } else if let Some(stop) = stop.take() {
-            stop.store(true, Ordering::Relaxed);
+            turned_off.get_or_insert_default();
+        } else if let Some(turned_off) = turned_off.take() {
+            turned_off.store(true, Ordering::Relaxed);
             self.send(Box::new(Engine::reset));
         }
     }
@@ -100,20 +153,31 @@ impl LiveLink {
     /// Finds the character whose window is open. Call it about once a second while CK3 is in front,
     /// but not before the last reply came. After a failure it pauses before it searches again. Pass
     /// `resumed` the first time after CK3 came back to the front, which ends those pauses.
+    ///
+    /// Every later request ends this early. The error says nothing about the character then.
     pub fn detect(
         &self,
         game: Game,
         resumed: bool,
         reply: impl FnOnce(Result<Target, String>) + Send + 'static,
     ) {
+        let gives_way = Arc::default();
+        self.end_search();
+        *lock(&self.gives_way) = Arc::clone(&gives_way);
         let action = move |engine: &mut Engine, stop: &_| engine.detect(&game, resumed, stop);
-        self.request(action, READ_INTERRUPTED, reply);
+        self.request(
+            gives_way,
+            self.search_limit,
+            action,
+            READ_INTERRUPTED,
+            reply,
+        );
     }
 
     /// Reads the DNA of the open character. An earlier change can no longer be undone afterwards.
     pub fn import(&self, game: Game, reply: impl FnOnce(Result<Import, String>) + Send + 'static) {
         let action = move |engine: &mut Engine, stop: &_| engine.import(&game, stop);
-        self.request(action, READ_INTERRUPTED, reply);
+        self.act(action, READ_INTERRUPTED, reply);
     }
 
     /// Changes the DNA of the open character to `dna`, which is persistent or Base64 text.
@@ -124,34 +188,64 @@ impl LiveLink {
         reply: impl FnOnce(Result<Applied, String>) + Send + 'static,
     ) {
         let action = move |engine: &mut Engine, stop: &_| engine.apply(&game, &dna, stop);
-        self.request(action, WRITE_INTERRUPTED, reply);
+        self.act(action, WRITE_INTERRUPTED, reply);
     }
 
     /// Restores the DNA from before the last [`apply`](Self::apply), if the same character is still
     /// open and nothing else has changed its DNA.
     pub fn undo(&self, game: Game, reply: impl FnOnce(Result<Target, String>) + Send + 'static) {
         let action = move |engine: &mut Engine, stop: &_| engine.undo(&game, stop);
-        self.request(action, WRITE_INTERRUPTED, reply);
+        self.act(action, WRITE_INTERRUPTED, reply);
+    }
+
+    /// The user waits for an action, but not for the search that runs all the time. An action finds
+    /// the character itself.
+    fn act<T: 'static>(
+        &self,
+        action: impl FnOnce(&mut Engine, &Stop) -> Result<T> + Send + 'static,
+        interrupted: &'static str,
+        reply: impl FnOnce(Result<T, String>) + Send + 'static,
+    ) {
+        self.end_search();
+        self.request(Arc::default(), self.limit, action, interrupted, reply);
+    }
+
+    fn end_search(&self) {
+        lock(&self.gives_way).store(true, Ordering::Relaxed);
     }
 
     /// `interrupted` is the message for a request that ends because of a bug in this crate.
     fn request<T: 'static>(
         &self,
-        action: impl FnOnce(&mut Engine, &AtomicBool) -> Result<T> + Send + 'static,
+        gives_way: Arc<AtomicBool>,
+        limit: Duration,
+        action: impl FnOnce(&mut Engine, &Stop) -> Result<T> + Send + 'static,
         interrupted: &'static str,
         reply: impl FnOnce(Result<T, String>) + Send + 'static,
     ) {
-        let stop = self.stop().clone();
+        let turned_off = lock(&self.turned_off).clone();
+        let asked = self.worker.asked.clone();
         self.send(Box::new(move |engine| {
-            let result = match stop {
+            let result = match turned_off {
                 None => Err(TURNED_OFF.into()),
-                Some(stop) if stop.load(Ordering::Relaxed) => Err(Error::Stopped),
-                Some(stop) => {
-                    let action = AssertUnwindSafe(|| action(engine, &stop));
-                    catch_unwind(action).unwrap_or_else(|_| {
+                Some(turned_off) => {
+                    // Its time begins now, however long it had to wait for others.
+                    let stop = Stop {
+                        turned_off,
+                        gives_way,
+                        deadline: Some(Instant::now() + limit),
+                        asked,
+                    };
+                    let action = AssertUnwindSafe(|| {
+                        stop.check()?;
+                        action(engine, &stop)
+                    });
+                    let result = catch_unwind(action).unwrap_or_else(|_| {
                         engine.reset();
                         Err(interrupted.into())
-                    })
+                    });
+                    *lock(&stop.asked) = None;
+                    result
                 }
             };
             let message = |error: Error| error.to_string().chars().take(MAX_MESSAGE).collect();
@@ -160,25 +254,24 @@ impl LiveLink {
     }
 
     fn send(&self, job: Job) {
-        if let Some(jobs) = &self.jobs {
+        if let Some(jobs) = &self.worker.jobs {
             // The thread only ends early if a reply panicked. Then nothing can be answered.
             let _ = jobs.send(job);
         }
-    }
-
-    fn stop(&self) -> MutexGuard<'_, Option<Arc<AtomicBool>>> {
-        self.stop.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Drop for LiveLink {
     fn drop(&mut self) {
         self.set_enabled(false);
-        self.jobs = None;
+        self.worker.jobs = None;
         // A reply can own the link. Its thread cannot wait for itself.
-        let is_worker = self.worker.thread().id() == thread::current().id();
+        let is_worker = self.worker.thread.thread().id() == thread::current().id();
         let start = Instant::now();
-        while !is_worker && !self.worker.is_finished() && start.elapsed() < self.patience {
+        while !is_worker
+            && (!self.worker.thread.is_finished() || self.is_changing())
+            && start.elapsed() < self.patience
+        {
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -195,6 +288,7 @@ mod tests {
 
     /// Much longer than any answer takes.
     const PATIENCE: Duration = Duration::from_secs(20);
+    const MOMENT: Duration = Duration::from_millis(50);
     const WAS_TURNED_OFF: &str = "Live Game Link was turned off.";
 
     fn link(simulation: &Simulation) -> LiveLink {
@@ -212,9 +306,8 @@ mod tests {
         let link = LiveLink::start(move || match first.lock().unwrap().take() {
             Some((may_go_on, begun)) => {
                 let open = move |_: &Game, _| {
-                    begun.send(()).unwrap();
-                    let _ = may_go_on.recv();
-                    Err(Error::Stopped)
+                    let _ = (begun.send(()), may_go_on.recv());
+                    Err("It goes on.".into())
                 };
                 Engine::with(Box::new(open), Arc::new(|| 0), Vec::new(), PathBuf::new())
             }
@@ -250,21 +343,6 @@ mod tests {
             "gene_shape_0={ \"shape_pos\" 103",
             "gene_shape_0={ \"shape_pos\" 211",
         )
-    }
-
-    /// Lets the next write take as long as the test needs. The first receiver tells that the write
-    /// has begun, and the sender lets it go on.
-    fn hold_write(simulation: &Simulation) -> (Receiver<()>, Sender<()>) {
-        let (begun, has_begun) = channel();
-        let (go_on, may_go_on) = channel();
-        let mut is_first = true;
-        simulation.on_event(move |_, event| {
-            if event == Event::Written && std::mem::take(&mut is_first) {
-                begun.send(()).unwrap();
-                may_go_on.recv_timeout(PATIENCE).unwrap();
-            }
-        });
-        (has_begun, go_on)
     }
 
     #[test]
@@ -312,21 +390,21 @@ mod tests {
             let sender = sender.clone();
             move |is_ok| sender.send((name, is_ok)).unwrap()
         };
-        let (detect, apply) = (reply("detect"), reply("apply"));
-        let (undo, again, import) = (reply("undo"), reply("undo again"), reply("import"));
-        link.detect(game.clone(), false, move |result| detect(result.is_ok()));
+        let (import, apply) = (reply("import"), reply("apply"));
+        let (undo, again, detect) = (reply("undo"), reply("undo again"), reply("detect"));
+        link.import(game.clone(), move |result| import(result.is_ok()));
         link.apply(game.clone(), dna, move |result| apply(result.is_ok()));
         link.undo(game.clone(), move |result| undo(result.is_ok()));
         link.undo(game.clone(), move |result| again(result.is_ok()));
-        link.import(game.clone(), move |result| import(result.is_ok()));
+        link.detect(game.clone(), false, move |result| detect(result.is_ok()));
         drop(sender);
         let answers: Vec<_> = answers.iter().collect();
         let expected = [
-            ("detect", true),
+            ("import", true),
             ("apply", true),
             ("undo", true),
             ("undo again", false),
-            ("import", true),
+            ("detect", true),
         ];
         assert_eq!(answers, expected);
     }
@@ -335,20 +413,11 @@ mod tests {
     fn turning_off_or_dropping_ends_a_long_search() {
         for drops_link in [false, true] {
             let simulation = Simulation::new();
-            for variable in STATICS {
-                simulation.state().put_word(variable, 0);
-            }
-            simulation.state().endless_heap = true;
-            let (begun, has_begun) = channel();
-            simulation.on_event(move |_, event| {
-                if event == Event::Searched {
-                    let _ = begun.send(());
-                }
-            });
+            let has_begun = endless_search(&simulation);
             let game = &simulation.game;
             let link = link(&simulation);
             link.set_enabled(true);
-            let searching = ask(|reply| link.detect(game.clone(), false, reply));
+            let searching = ask(|reply| link.import(game.clone(), reply));
             let waiting = ask(|reply| link.import(game.clone(), reply));
             has_begun.recv_timeout(PATIENCE).unwrap();
             if drops_link {
@@ -387,7 +456,7 @@ mod tests {
             let link = link(&simulation);
             link.set_enabled(true);
             let dna = changed_dna(&link, game);
-            let (has_begun, go_on) = hold_write(&simulation);
+            let (has_begun, go_on) = simulation.hold_write();
             let writing = ask(|reply| link.apply(game.clone(), dna, reply));
             let waiting = ask(|reply| link.undo(game.clone(), reply));
             has_begun.recv_timeout(PATIENCE).unwrap();
@@ -411,30 +480,153 @@ mod tests {
         }
     }
 
+    /// Lets the search for the open character go on forever.
+    fn endless_search(simulation: &Simulation) -> Receiver<()> {
+        for variable in STATICS {
+            simulation.state().put_word(variable, 0);
+        }
+        simulation.state().endless_heap = true;
+        let (begun, has_begun) = channel();
+        simulation.on_event(move |_, event| {
+            if event == Event::Searched {
+                let _ = begun.send(());
+            }
+        });
+        has_begun
+    }
+
     #[test]
-    fn a_game_that_never_answers_is_left_behind() {
+    fn an_action_does_not_wait_for_the_search() {
+        let simulation = Simulation::new();
+        let game = &simulation.game;
+        let link = link(&simulation);
+        link.set_enabled(true);
+        let dna = changed_dna(&link, game);
+        let statics = STATICS.map(|variable| simulation.state().word(variable));
+        type Action<'a> = Box<dyn Fn() -> Result<(), String> + 'a>;
+        let actions: [Action; 3] = [
+            Box::new(|| wait(&ask(|reply| link.import(game.clone(), reply))).map(drop)),
+            Box::new(|| wait(&ask(|reply| link.apply(game.clone(), dna.clone(), reply))).map(drop)),
+            Box::new(|| wait(&ask(|reply| link.undo(game.clone(), reply))).map(drop)),
+        ];
+        for action in actions {
+            let has_begun = endless_search(&simulation);
+            let searching = ask(|reply| link.detect(game.clone(), true, reply));
+            has_begun.recv_timeout(PATIENCE).unwrap();
+            for (variable, object) in STATICS.into_iter().zip(statics) {
+                simulation.state().put_word(variable, object);
+            }
+            assert_eq!(action(), Ok(()));
+            assert!(
+                searching.try_recv().unwrap().is_err(),
+                "it was answered first"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_search_ends_an_older_one() {
+        let simulation = Simulation::new();
+        let game = &simulation.game;
+        let link = link(&simulation);
+        link.set_enabled(true);
+        let has_begun = endless_search(&simulation);
+        let older = ask(|reply| link.detect(game.clone(), false, reply));
+        has_begun.recv_timeout(PATIENCE).unwrap();
+        let newer = ask(|reply| link.detect(game.clone(), false, reply));
+        assert!(wait(&older).is_err());
+        assert!(newer.try_recv().is_err(), "it goes on");
+        drop(link);
+        assert_eq!(wait(&newer).unwrap_err(), WAS_TURNED_OFF);
+    }
+
+    #[test]
+    fn the_time_for_an_action_begins_with_it() {
+        let simulation = Simulation::new();
+        let (mut link, stuck, go_on) = stuck_link(&simulation);
+        link.limit = Duration::from_secs(1);
+        let imported = ask(|reply| link.import(simulation.game.clone(), reply));
+        thread::sleep(link.limit + MOMENT);
+        assert!(link.leave_stuck_thread().is_none(), "it can still go on");
+        drop(go_on);
+        assert!(wait(&stuck).is_err());
+        assert_eq!(wait(&imported).unwrap_err(), "It goes on.");
+    }
+
+    #[test]
+    fn a_request_that_takes_too_long_changes_nothing() {
+        let simulation = Simulation::new();
+        let game = &simulation.game;
+        let mut link = link(&simulation);
+        link.set_enabled(true);
+        let dna = changed_dna(&link, game);
+        link.set_enabled(false);
+        link.set_enabled(true);
+        (link.limit, link.search_limit) = (MOMENT, MOMENT);
+        let _has_begun = endless_search(&simulation);
+        let applied = wait(&ask(|reply| link.apply(game.clone(), dna, reply)));
+        assert_eq!(applied.unwrap_err(), TOO_LATE);
+        assert!(simulation.state().writes.is_empty());
+        let found = wait(&ask(|reply| link.detect(game.clone(), true, reply)));
+        assert_eq!(found.unwrap_err(), TOO_LATE);
+        assert!(link.leave_stuck_thread().is_none(), "it is not stuck");
+    }
+
+    #[test]
+    fn a_thread_that_is_stuck_is_left_behind() {
         let simulation = Simulation::new();
         let (mut link, stuck, go_on) = stuck_link(&simulation);
         let waiting = ask(|reply| link.detect(simulation.game.clone(), false, reply));
-        link.restart();
+        assert_eq!(link.leave_stuck_thread(), None, "it may only be slow");
+        link.silence = MOMENT;
+        thread::sleep(MOMENT * 2);
+        assert_eq!(link.leave_stuck_thread(), Some(TOO_LATE));
+        assert_eq!(link.leave_stuck_thread(), None, "the new one is not stuck");
         let answer = ask(|reply| link.detect(simulation.game.clone(), false, reply));
         assert_eq!(wait(&answer).unwrap().name, "Aella");
         assert!(stuck.try_recv().is_err() && waiting.try_recv().is_err());
         drop(go_on);
-        assert_eq!(wait(&stuck).unwrap_err(), WAS_TURNED_OFF);
+        assert!(wait(&stuck).is_err());
         assert_eq!(wait(&waiting).unwrap_err(), WAS_TURNED_OFF);
+    }
 
-        link.set_enabled(false);
-        link.restart();
-        let answer = ask(|reply| link.detect(simulation.game.clone(), false, reply));
-        assert_eq!(wait(&answer).unwrap_err(), "Live Game Link is turned off.");
+    #[test]
+    fn a_new_change_waits_for_one_that_was_left_behind() {
+        let simulation = Simulation::new();
+        let game = &simulation.game;
+        let (has_begun, go_on) = simulation.hold_write();
+        let mut link = link(&simulation);
+        link.set_enabled(true);
+        let first = changed_dna(&link, game);
+        let second = first.replace("\"shape_pos\" 211", "\"shape_pos\" 77");
+        let left_behind = ask(|reply| link.apply(game.clone(), first, reply));
+        has_begun.recv_timeout(PATIENCE).unwrap();
+        link.silence = MOMENT;
+        thread::sleep(MOMENT * 2);
+        assert_eq!(link.leave_stuck_thread(), Some(WRITE_UNCONFIRMED));
+
+        let opened = simulation.state().opened.len();
+        let applied = ask(|reply| link.apply(game.clone(), second, reply));
+        assert!(applied.recv_timeout(MOMENT * 2).is_err());
+        assert_eq!(
+            simulation.state().opened.len(),
+            opened,
+            "it waits before it reads"
+        );
+        go_on.send(()).unwrap();
+        assert_eq!(wait(&applied).unwrap().target.name, "Aella");
+        assert!(wait(&left_behind).is_ok(), "the app ignores this answer");
+        let strength = || simulation.state().dna()[3 * 4 + 1];
+        assert_eq!((strength(), simulation.state().writes.len()), (77, 2));
+        wait(&ask(|reply| link.undo(game.clone(), reply))).unwrap();
+        assert_eq!(strength(), 211, "Undo restores what the first change left");
     }
 
     #[test]
     fn dropping_does_not_wait_forever() {
         let simulation = Simulation::new();
         let (mut link, stuck, _go_on) = stuck_link(&simulation);
-        link.patience = Duration::from_millis(50);
+        link.patience = MOMENT;
         drop(link);
         assert!(stuck.try_recv().is_err(), "it was not answered yet");
     }

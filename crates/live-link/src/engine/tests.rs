@@ -744,8 +744,8 @@ fn turning_off_ends_every_step_before_the_write() {
             player.clear_statics();
             player.state().endless_heap = true;
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let raised = stop.clone();
+        let stop = Stop::default();
+        let raised = stop.turned_off.clone();
         let mut later = 0;
         player.simulation.on_event(move |_, event| {
             later += u32::from(raised.load(Ordering::Relaxed));
@@ -753,9 +753,49 @@ fn turning_off_ends_every_step_before_the_write() {
             raised.store(event == expected, Ordering::Relaxed);
         });
         let result = player.engine.apply(&player.simulation.game, &dna, &stop);
-        assert_eq!(result, Err(Error::Stopped), "{expected:?}");
+        assert_eq!(
+            problem(result),
+            "Live Game Link was turned off.",
+            "{expected:?}"
+        );
         assert!(player.state().writes.is_empty());
     }
+}
+
+#[test]
+fn a_search_that_was_ended_forgets_nothing() {
+    let mut player = Player::without_statics();
+    assert_eq!(player.detect(), Ok(aella()));
+    player.state().set_opacity(GUI_OBJECT, 0.0);
+    player.simulation.pass_seconds(60);
+    player.state().endless_heap = true;
+    let stop = Stop::default();
+    let raised = stop.gives_way.clone();
+    player.simulation.on_event(move |_, event| {
+        raised.fetch_or(event == Event::Searched, Ordering::Relaxed);
+    });
+    let ended = player.engine.detect(&player.simulation.game, false, &stop);
+    assert!(ended.is_err_and(|error| error.is_stopped()));
+    assert_eq!(player.searches().1, 2);
+
+    /* The user opened the same window again meanwhile. */
+    player.state().set_opacity(GUI_OBJECT, 1.0);
+    assert!(player.import().is_ok());
+    assert_eq!(player.searches().1, 2, "the known window is enough");
+    player.state().set_opacity(GUI_OBJECT, 0.0);
+    player.state().endless_heap = false;
+    assert!(player.detect().is_err());
+    assert_eq!(player.searches().1, 3, "the poll does not wait after it");
+}
+
+#[test]
+fn a_setup_that_was_ended_does_not_count_as_failed() {
+    let mut player = Player::new();
+    let stop = Stop::default();
+    stop.gives_way.store(true, Ordering::Relaxed);
+    let ended = player.engine.detect(&player.simulation.game, false, &stop);
+    assert!(ended.is_err_and(|error| error.is_stopped()));
+    assert_eq!(player.detect(), Ok(aella()), "without a pause");
 }
 
 #[test]
@@ -765,8 +805,8 @@ fn turning_off_never_interrupts_a_write() {
         let dna = player.changed_dna(211);
         let original = player.state().dna();
         player.state().broken_writes = broken_writes;
-        let stop = Arc::new(AtomicBool::new(false));
-        let raised = stop.clone();
+        let stop = Stop::default();
+        let raised = stop.turned_off.clone();
         player.simulation.on_event(move |_, event| {
             raised.fetch_or(event == Event::Written, Ordering::Relaxed);
         });

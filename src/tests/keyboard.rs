@@ -66,6 +66,57 @@ fn menus_open_with_the_keyboard_and_give_it_back() {
 }
 
 #[test]
+fn the_menu_key_opens_the_menu_of_a_record() {
+    let mut test = Test::open(&court());
+    for view in [View::Cards, View::Table] {
+        test.rt.state.view = view;
+        test.frames();
+        test.focus("card-a");
+        test.press(Key::ContextMenu);
+        assert_eq!(test.focused(), "context-manage");
+        let rows = test.rt.elements();
+        let first = rows.iter().find(|row| row.focused).unwrap();
+        assert!(first.focus_visible, "one sees which row it is");
+        test.press(Key::Down);
+        assert_eq!(test.focused(), "context-appearance");
+        test.press(Key::Escape);
+        assert_eq!(
+            (test.s().popup.is_none(), test.focused().as_str()),
+            (true, "card-a")
+        );
+    }
+    test.press(Key::ContextMenu);
+    test.press(Key::Down);
+    test.press(Key::Down);
+    test.press(Key::Enter);
+    assert!(test.s().is_favorite("a"));
+    assert_eq!(test.focused(), "card-a");
+
+    test.focus("collection-Wessex");
+    test.press(Key::ContextMenu);
+    assert_eq!(test.focused(), "context-rename");
+    test.press(Key::Enter);
+    test.press(Key::Escape);
+    assert_eq!(test.focused(), "collection-Wessex");
+}
+
+#[test]
+fn a_right_click_can_be_continued_with_the_keyboard() {
+    let mut test = Test::open(&court());
+    test.right_click("card-z");
+    test.press(Key::Up);
+    test.press(Key::Enter);
+    assert!(matches!(test.s().dialog, Some(Dialog::DeleteCharacter)));
+
+    let mut test = Test::open(&court());
+    test.ctrl_click("card-a");
+    test.right_click("card-a");
+    assert_eq!(test.focused(), "context-transfer");
+    test.click("card-m");
+    assert!(test.s().popup.is_none());
+}
+
+#[test]
 fn a_click_beside_a_menu_takes_the_keyboard_along() {
     let mut test = Test::open(&court());
     test.click("menu-File");
@@ -157,6 +208,8 @@ fn colors_are_mixed_with_the_keyboard() {
         stronger[0] == darker[0] && stronger[2] < darker[2],
         "{stronger:?}"
     );
+    let spoken = format!("{:?}", test.rt.accessibility_tree());
+    assert!(spoken.contains("%, brightness "), "it says where it is");
     test.focus("mix-hue");
     test.press(Key::Right);
     assert_ne!(color(&test), Some(stronger));
@@ -214,10 +267,37 @@ fn every_dialog_fits_into_the_smallest_window() {
     for (last, open) in dialogs {
         test.rt.update(open);
         test.frames();
-        test.can_be_seen("dialog-close");
-        test.can_be_seen(last);
+        /* Both are always there, wherever the content is scrolled to. */
+        test.is_seen("dialog-close");
+        test.is_seen(last);
         test.click(last);
         test.rt.update(|s, _| s.dialog = None);
         test.frames();
     }
+}
+
+#[test]
+fn a_crop_is_made_in_the_smallest_window_without_scrolling() {
+    let mut test = Test::open(&court()).in_smallest_window();
+    test.rt.update(|s, _| s.start_crop(picture(), "a".into()));
+    test.frames();
+    let place = |test: &Test, key: &str| test.rt.find(key).unwrap();
+    let (zoom, confirm) = (place(&test, "crop-zoom"), place(&test, "dialog-confirm"));
+    assert!(zoom.1 + 30.0 < confirm.1, "{zoom:?} is above {confirm:?}");
+    assert_eq!(test.focused(), "crop-zoom");
+    test.click("crop-zoom");
+    let Some(Dialog::Crop(crop)) = &test.s().dialog else {
+        panic!("the picture is gone")
+    };
+    assert_eq!(crop.zoom, 2.0, "a click in the middle of the slider");
+
+    /* The square is smaller here, and the picture still follows the pointer. */
+    let (before, (x, y)) = (place(&test, "crop-picture"), place(&test, "crop-stage"));
+    test.rt.pointer_move(x, y);
+    test.rt.pointer_down(x, y);
+    test.rt.pointer_move(x + 30.0, y);
+    test.rt.pointer_up(x + 30.0, y);
+    test.frames();
+    let after = place(&test, "crop-picture");
+    assert!((after.0 - before.0 - 30.0).abs() < 0.6 && after.1 == before.1);
 }

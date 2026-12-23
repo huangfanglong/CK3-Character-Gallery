@@ -166,7 +166,8 @@ impl Gallery {
             self.inform(warning, tx);
         }
         self.sync_dock();
-        self.start_dock(tx);
+        /* If this does not work yet, `poll_settings` tries it again. */
+        let _ = self.load_dock_settings();
         if self.waits_for_settings() {
             tx.wake_after(SETTINGS_RETRY);
         }
@@ -186,7 +187,7 @@ impl Gallery {
         self.next_settings_look = now + SETTINGS_RETRY.as_secs_f64();
         tx.wake_after(SETTINGS_RETRY);
         let gallery = !self.settings_loaded && self.load_settings().is_ok();
-        let dock = !self.dock.has_settings() && self.load_dock_settings(tx).is_ok();
+        let dock = !self.dock.has_settings() && self.load_dock_settings().is_ok();
         gallery | dock
     }
 

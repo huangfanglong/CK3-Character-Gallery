@@ -1,13 +1,13 @@
 //! A character as a card in the grid.
 
-use rune::{Align, Color, DragPayload, El, PayloadHoverPhase, col, el, row, text};
+use rune::{Align, Color, DragPayload, El, PayloadHoverPhase, PointerPress, col, el, row, text};
 
 use super::icons::*;
 use super::portrait::portrait;
 use super::sidebar::insertion_mark;
 use super::theme::*;
 use super::widgets::pressable;
-use crate::gallery::{ContextTarget, Gallery, PictureSize, Place, Popup, Reorder};
+use crate::gallery::{ContextTarget, Gallery, PictureSize, Place, Reorder};
 use archive::Character;
 
 /// Width by height of a portrait on a card.
@@ -67,7 +67,7 @@ pub fn press(s: &mut Gallery, id: &str, tx: &mut rune::Tx) {
     }
 }
 
-pub fn right_click(s: &mut Gallery, id: &str, x: f32, y: f32) {
+pub fn right_click(s: &mut Gallery, id: &str, at: PointerPress, tx: &mut rune::Tx) {
     if s.is_sample() {
         return;
     }
@@ -80,7 +80,7 @@ pub fn right_click(s: &mut Gallery, id: &str, x: f32, y: f32) {
     } else {
         ContextTarget::Character(id.to_owned())
     };
-    s.popup = Some(Popup::Context { x, y, on });
+    s.open_context_menu(on, format!("card-{id}"), at, tx);
 }
 
 pub fn card(s: &Gallery, place: Place, index: usize, look: CardLook) -> El {
@@ -149,7 +149,7 @@ pub fn card(s: &Gallery, place: Place, index: usize, look: CardLook) -> El {
         character.name.as_str(),
         move |s, tx| press(s, &pressed, tx),
     )
-    .on_secondary_press(move |s: &mut Gallery, at, _| right_click(s, &clicked, at.x, at.y))
+    .on_secondary_press(move |s: &mut Gallery, at, tx| right_click(s, &clicked, at, tx))
     .on_hover_change(move |s: &mut Gallery, inside, _| {
         if inside {
             s.hovered = Some(hover.clone());

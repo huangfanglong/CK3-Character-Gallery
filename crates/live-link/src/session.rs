@@ -121,12 +121,13 @@ impl Session {
         if !search_heap && !search_statics {
             return Err(error);
         }
-        if search_heap {
-            self.heap = None;
-        }
+        let known = self.heap.take_if(|_| search_heap);
         let result = self.read_once(memory, background, false);
-        if result.is_err() && !background {
-            self.heap = None;
+        match &result {
+            // The next request may find a window among these objects without a search.
+            Err(error) if error.is_stopped() => self.heap = self.heap.take().or(known),
+            Err(_) if !background => self.heap = None,
+            _ => {}
         }
         result
     }
@@ -372,7 +373,9 @@ impl Session {
         }
         let window = self.image.base + u64::from(self.layout.window_vtable);
         let found = find_instances(memory, [window, self.image.vtable(DATABASE)?]);
-        self.next_heap_search = (self.clock)() + HEAP_SEARCH_PAUSE;
+        if !found.as_ref().is_err_and(Error::is_stopped) {
+            self.next_heap_search = (self.clock)() + HEAP_SEARCH_PAUSE;
+        }
         let [windows, databases] = found?;
         Ok(self.heap.insert(HeapObjects { windows, databases }).clone())
     }
