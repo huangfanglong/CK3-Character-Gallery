@@ -2,7 +2,7 @@ function showLiveGameLinkConsent() {
   if (!desktop?.setLiveGameLinkChoice || state.gameDockPreferences?.liveLink?.decision !== 'undecided') return;
   state.liveLinkConsentPending = true;
   state.activeMenu = null;
-  state.modal = `<div class="modal-backdrop live-link-backdrop"><div class="modal live-link-consent" role="dialog" aria-modal="true" aria-labelledby="live-link-title" aria-describedby="live-link-description"><div class="live-link-emblem" aria-hidden="true"><span>B</span><i></i><span>CK3</span></div><p class="eyebrow">OPTIONAL · LIVE GAME LINK</p><h2 id="live-link-title">Allow the app to link with your game?</h2><p class="modal-copy" id="live-link-description">Create a portrait or apply DNA straight from the game window using the in-game dock overlay, without having to switch tabs.</p><div class="live-link-permissions"><p><strong>Only when you choose an action</strong><span>Reads the CK3 process to Import a character straight into the app. Write access for Apply DNA to the selected character in-game or Undo.</span></p></div><p class="live-link-caveat">Game updates or modded gene catalogs may be incompatible.</p><div class="modal-actions"><button class="outline-button" data-action="live-link-decline">Keep off</button><button class="primary-button" data-action="live-link-accept" autofocus>Enable Live Game Link ${icon('arrow')}</button></div><p class="live-link-choice-note">You can toggle this feature ON/OFF in File → Live Game Link.</p></div></div>`;
+  state.modal = `<div class="modal-backdrop live-link-backdrop"><div class="modal live-link-consent" role="dialog" aria-modal="true" aria-labelledby="live-link-title" aria-describedby="live-link-description"><div class="live-link-emblem" aria-hidden="true"><span>B</span><i></i><span>CK3</span></div><p class="eyebrow">OPTIONAL · LIVE GAME LINK</p><h2 id="live-link-title">Allow the app to link with your game?</h2><p class="modal-copy" id="live-link-description">Create a portrait or apply DNA straight from the game window using the in-game dock overlay, without having to switch tabs.</p><div class="live-link-permissions"><p><strong>Reads CK3 while the game is in front</strong><span>About once a second, the app reads the game’s memory to see which character window is open. Import copies that character’s DNA.</span></p><p><strong>Writes only when you choose Apply or Undo</strong><span>Apply changes the DNA of the character open in the game. Undo puts the previous DNA back.</span></p></div><p class="live-link-caveat">Game updates or modded gene catalogs may be incompatible.</p><div class="modal-actions"><button class="outline-button" data-action="live-link-decline">Keep off</button><button class="primary-button" data-action="live-link-accept" autofocus>Enable Live Game Link ${icon('arrow')}</button></div><p class="live-link-choice-note">You can toggle this feature ON/OFF in File → Live Game Link.</p></div></div>`;
   render('modal');
   focusWithoutScroll(document.querySelector('[data-action="live-link-accept"]'));
 }
@@ -312,17 +312,26 @@ async function handleModalAction(name) {
     if (nameValue.length > MAX_COLLECTION_NAME_LENGTH) { showToast(`Collection names cannot exceed ${MAX_COLLECTION_NAME_LENGTH} characters.`, 'info'); input.focus(); input.select(); return; }
     const destinations = state.preview ? localPreviewGalleries() : state.galleries;
     if (destinations.some((gallery) => gallery.name.toLowerCase() === nameValue.toLowerCase())) { showToast('A collection with that name already exists. Choose a different name to import it as a separate collection.', 'info'); return input.focus(); }
+    /* Copying the portraits takes a moment. A second click must not import the folder again. */
+    const folder = state.importFolder;
+    state.importFolder = null;
     try {
-      const imported = await desktop.importGallery(state.importFolder, nameValue);
+      const imported = await desktop.importGallery(folder, nameValue);
       const previewSnapshot = leavePreviewLibrary();
-      state.galleries.push(imported); state.activeGallery = imported.name; state.allGalleries = false; resetSelection(); clearFilters(false); state.filterPanelOpen = false; state.sort = gallerySortMode(imported); state.modal = null; state.importFolder = null; cancelBatchSelection(false); render();
+      /* Another collection can have taken the name in the meantime. */
+      imported.name = uniqueCollectionName(imported.name);
+      state.galleries.push(imported); state.activeGallery = imported.name; state.allGalleries = false; resetSelection(); clearFilters(false); state.filterPanelOpen = false; state.sort = gallerySortMode(imported); state.modal = null; cancelBatchSelection(false); render();
       if (await saveLibrary()) showToast('Collection imported into the archive.', 'success');
       else if (previewSnapshot) {
         state.galleries = state.galleries.filter((gallery) => gallery !== imported);
         restorePreviewLibrary(previewSnapshot);
         render();
+        await cleanupUnusedPortraits(imported.characters.flatMap((character) => character.images));
       }
-    } catch (error) { showToast(readableError(error, 'The collection could not be imported.'), 'info'); }
+    } catch (error) {
+      state.importFolder ??= folder;
+      showToast(readableError(error, 'The collection could not be imported.'), 'info');
+    }
   }
   if (name === 'save-dna') {
     const character = getActiveCharacter(); const input = document.querySelector('#dna-input'); if (character && input) { character.dna = input.value; character.modified = Date.now(); state.dnaHistory = null; state.focusDnaSave = false; state.modal = null; render(); if (await saveLibrary()) showToast('DNA saved to the archive.', 'success'); }

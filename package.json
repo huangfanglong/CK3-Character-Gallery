@@ -1,6 +1,6 @@
 {
   "name": "ck3-character-gallery",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "private": true,
   "author": "Huang Fang Long",
   "license": "MIT",
@@ -11,6 +11,7 @@
     "postinstall": "node node_modules/electron/install.js",
     "lint": "eslint .",
     "licenses:check": "node scripts/check-licenses.cjs",
+    "release:notes": "node scripts/release-notes.cjs",
     "test:archive": "node scripts/test-archive-store.cjs",
     "test:portraits": "node scripts/test-portrait-processor.cjs && node scripts/test-portrait-worker.cjs && node scripts/test-portrait-source-manager.cjs && node scripts/test-portrait-preview-store.cjs",
     "test:playback": "node scripts/test-portrait-playback.cjs",
@@ -19,6 +20,7 @@
     "test:capture-ui-runtime": "electron scripts/smoke-capture-ui-runtime.cjs",
     "test:capture-loop-runtime": "electron scripts/smoke-capture-loop-runtime.cjs",
     "test:game-dock-runtime": "electron scripts/smoke-game-dock-runtime.cjs",
+    "test:dock-framing-runtime": "node scripts/smoke-dock-framing-runtime.cjs",
     "test:game-dock-native-shape": "electron scripts/smoke-game-dock-native-shape.cjs && npm run test:game-dock-click-reliability",
     "test:game-dock-click-reliability": "electron scripts/smoke-game-dock-click-reliability.cjs",
     "test:live-dock-recovery": "electron scripts/smoke-live-game-dock-recovery.cjs",
@@ -26,6 +28,7 @@
     "test:package-portrait-worker": "node scripts/smoke-packaged-portrait-worker.cjs",
     "test:package-game-dock": "node scripts/smoke-packaged-game-dock.cjs",
     "test:shutdown": "node scripts/smoke-main-shutdown.cjs",
+    "test:second-launch": "node scripts/smoke-second-launch.cjs",
     "test:capture-sessions": "node scripts/test-capture-session-manager.cjs",
     "test:capture-geometry": "node scripts/test-capture-geometry.cjs",
     "test:capture-shortcuts": "node scripts/test-capture-shortcuts.cjs",
@@ -33,7 +36,7 @@
     "test:live-link": "node scripts/test-live-dna-codec.cjs && node scripts/test-live-game-catalog.cjs && node scripts/test-live-game-engine.cjs && node scripts/test-live-game-bridge.cjs && node scripts/test-live-game-service.cjs",
     "test:game-dock": "npm run test:live-link && node scripts/test-windows-game-monitor.cjs && node scripts/test-windows-cursor-guard.cjs && node scripts/test-game-dock.cjs && node scripts/test-game-dock-commands.cjs && node scripts/test-character-records.cjs && node scripts/test-game-dock-service.cjs && node scripts/test-game-dock-workflow.cjs",
     "test:renderer": "node scripts/smoke-renderer.cjs",
-    "test": "npm run lint && npm run test:archive && npm run test:portraits && npm run test:playback && npm run test:capture && npm run test:capture-sessions && npm run test:capture-geometry && npm run test:capture-shortcuts && npm run test:transfer && npm run test:game-dock && npm run test:shutdown && npm run test:renderer",
+    "test": "npm run lint && npm run test:archive && npm run test:portraits && npm run test:playback && npm run test:capture && npm run test:capture-sessions && npm run test:capture-geometry && npm run test:capture-shortcuts && npm run test:transfer && npm run test:game-dock && npm run test:shutdown && npm run test:second-launch && npm run test:renderer",
     "package:win": "electron-builder --win --x64 && node scripts/verify-package-licenses.cjs",
     "package:win:dir": "electron-builder --win --x64 --dir && node scripts/verify-package-licenses.cjs"
   },
@@ -90,6 +93,9 @@
       "icon": "assets/bloodline-index.ico",
       "target": "portable",
       "artifactName": "${productName}-${version}-${arch}.${ext}"
+    },
+    "portable": {
+      "unpackDirName": true
     }
   },
   "dependencies": {

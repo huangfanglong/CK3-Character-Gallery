@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { usableCharacter } = require('./archive-store.cjs');
 
 const SORT_MODES = new Set(['recent', 'custom', 'name', 'oldest']);
 
@@ -145,14 +146,15 @@ async function importGalleryFromFolder(folder, galleryName, destinationDataDirec
   const importedCharacters = [];
   const createdDirectories = [];
   try {
-    for (const source of sourceCharacters) {
-      if (!source || typeof source !== 'object' || typeof source.name !== 'string') continue;
+    for (const entry of sourceCharacters) {
+      if (!entry || typeof entry !== 'object' || typeof entry.name !== 'string') continue;
+      const source = usableCharacter(entry).character;
       const id = crypto.randomUUID();
       const characterDirectory = path.join(destinationDataDirectory, 'images', id);
       createdDirectories.push(characterDirectory);
       const sourceId = typeof source.id === 'string' && /^[a-zA-Z0-9-]+$/.test(source.id) ? source.id : '';
-      const sourceImages = Array.isArray(source.images) && sourceId
-        ? source.images.filter((image) => typeof image === 'string').map((image) => path.join(resolvedFolder, 'images', sourceId, path.basename(image)))
+      const sourceImages = source.images && sourceId
+        ? source.images.map((image) => path.join(resolvedFolder, 'images', sourceId, path.basename(image)))
         : typeof source.image === 'string' && sourceId
           ? [path.join(resolvedFolder, 'images', `${sourceId}.png`)]
           : [];
@@ -168,7 +170,7 @@ async function importGalleryFromFolder(folder, galleryName, destinationDataDirec
         name: source.name,
         images,
         dna: typeof source.dna === 'string' ? source.dna : '',
-        tags: Array.isArray(source.tags) ? source.tags.filter((tag) => typeof tag === 'string') : [],
+        tags: source.tags || [],
         created: Number.isFinite(Number(source.created)) ? Number(source.created) : Date.now(),
         modified: Number.isFinite(Number(source.modified)) ? Number(source.modified) : Date.now(),
         variants: images.length,

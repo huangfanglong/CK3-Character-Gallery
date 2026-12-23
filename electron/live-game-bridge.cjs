@@ -104,12 +104,19 @@ class LiveGameBridge {
     });
   }
   // Initial read-only discovery can take several minutes in a large CK3 session.
-  detect(game) { return this.request('detect', { game }, 10 * 60_000); }
+  detect(game, resumed = false) { return this.request('detect', { game, resumed }, 10 * 60_000); }
   import(game) { return this.request('import', { game }); }
   prepareApply(game, selection) { return this.request('prepare-apply', { game, selection }); }
   confirmApply(game, token) { return this.request('confirm-apply', { game, token }); }
   undo(game) { return this.request('undo', { game }); }
-  cancel() { if (this.worker && this.enabled) return this.request('cancel', {}, 5000); return Promise.resolve(true); }
+  /* Cancelling only drops a prepared apply. The worker can be minutes into a search of CK3's
+     memory, so nothing waits for its answer: a timeout would stop that search and lose the
+     Undo of an earlier write. The worker handles messages in order, so every later command
+     still runs after the cancellation. */
+  cancel() {
+    if (this.enabled && this.worker && this.workerReady) this.worker.postMessage({ action: 'cancel' });
+    return Promise.resolve(true);
+  }
   stopWorker() {
     ++this.generation;
     this.workerReady = false;

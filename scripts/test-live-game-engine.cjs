@@ -232,6 +232,145 @@ assert.equal(decoded([0x48, 0xc7, 0xc0, 0x78, 0x56, 0x34, 0x12]).size, 7, 'REX.W
   assert.equal(recoveredHeap.process.writeCalls.length, 0);
   await recoveredEngine.setEnabled(false);
 
+  /* Recent builds have no module-global pointers. Looking for them reads all of .data, so
+     the one-second poll must not repeat a search that already failed. */
+  const pointerless = liveFixture();
+  const { idler: savedIdler, database: savedDatabase } = pointerless.process.objects;
+  const pointerSlots = BASE + BigInt(RVA.data);
+  const clearPointers = () => { pointerless.process.patch(pointerSlots, 0, 0, 8); pointerless.process.patch(pointerSlots, 8, 0, 8); };
+  clearPointers();
+  let onHeap = true;
+  pointerless.process.findVtableInstances = async (_handle, addresses) => new Map([
+    [addresses[0].toString(16), onHeap ? [pointerless.process.objects.window] : []],
+    [addresses[1].toString(16), onHeap ? [savedDatabase] : []],
+  ]);
+  let staticSearches = 0;
+  let pollTime = 10_000;
+  const countingResolver = (executable, base, read) => {
+    const counted = new Ck3LayoutResolver(executable, base, read);
+    const findStatic = counted.findStatic.bind(counted);
+    counted.findStatic = (className) => { staticSearches += 1; return findStatic(className); };
+    return counted;
+  };
+  const pointerlessEngine = new LiveGameEngine({ process: pointerless.process, readFile: async () => pointerless.pe.buffer, resolverFactory: countingResolver, now: () => pollTime });
+  pointerlessEngine.loadCatalog = async () => pointerless.catalog;
+  await pointerlessEngine.setEnabled(true);
+  assert.equal((await pointerlessEngine.detect(pointerless.game)).target.id, 1);
+  assert.equal(staticSearches, 2, 'The first poll looks for both static objects once.');
+  for (let poll = 0; poll < 60; poll += 1) { pollTime += 1000; assert.equal((await pointerlessEngine.detect(pointerless.game)).target.id, 1); }
+  assert.equal(staticSearches, 2, 'Later polls use the objects already found on the heap.');
+  assert.equal((await pointerlessEngine.import(pointerless.game)).target.id, 1);
+  assert.equal(staticSearches, 2, 'Import uses them too instead of searching again.');
+  await pointerlessEngine.setEnabled(false);
+
+  /* In the main menu neither place has the objects yet. */
+  onHeap = false;
+  staticSearches = 0;
+  await pointerlessEngine.setEnabled(true);
+  for (let poll = 0; poll < 30; poll += 1) { pollTime += 1000; await assert.rejects(pointerlessEngine.detect(pointerless.game), /character database is unavailable/); }
+  assert.ok(staticSearches <= 8, `Waiting for a save must not search every second (${staticSearches} searches in 30 polls).`);
+  const restorePointers = () => { pointerless.process.pointer(pointerSlots, 0, savedIdler); pointerless.process.pointer(pointerSlots, 8, savedDatabase); };
+  const pollsUntilFound = async () => {
+    for (let polls = 1; polls < 60; polls += 1) {
+      pollTime += 1000;
+      if (await pointerlessEngine.detect(pointerless.game).then(() => true, () => false)) return polls;
+    }
+    return Infinity;
+  };
+  restorePointers();
+  let polls = await pollsUntilFound();
+  assert.ok(polls <= 5, `A loaded save is found within seconds (${polls} polls).`);
+  await pointerlessEngine.setEnabled(false);
+
+  /* After another save is loaded, the heap can still hold the old, closed window. It must not
+     hide the new one until the long pause between heap searches is over. */
+  const closedWindow = 0x5c00000n;
+  const closedGui = 0x5d00000n;
+  pointerless.process.add(closedWindow, Buffer.alloc(0x1000));
+  pointerless.process.add(closedGui, Buffer.alloc(0x1000));
+  pointerless.process.pointer(closedWindow, 0, BASE + BigInt(pointerless.pe.vtables.window));
+  pointerless.process.pointer(closedWindow, 0x60, closedGui);
+  pointerless.process.patch(closedWindow, 0xc8, 1, 4);
+  pointerless.process.pointer(closedGui, 0, BASE + BigInt(pointerless.pe.vtables.gui));
+  let heapSearches = 0;
+  pointerless.process.findVtableInstances = async (_handle, addresses) => {
+    heapSearches += 1;
+    return new Map([[addresses[0].toString(16), [closedWindow]], [addresses[1].toString(16), [savedDatabase]]]);
+  };
+  for (const resumed of [false, true]) {
+    clearPointers();
+    staticSearches = 0;
+    heapSearches = 0;
+    await pointerlessEngine.setEnabled(true);
+    for (let poll = 0; poll < 33; poll += 1) { await assert.rejects(pointerlessEngine.detect(pointerless.game), /character window is closed/); pollTime += 1000; }
+    assert.equal(heapSearches, 2, 'A closed window repeats the slow heap search only after its long pause.');
+    assert.ok(staticSearches <= 14, `A closed window must not repeat the static search every second (${staticSearches} searches in 33 polls).`);
+    /* The next static search is 2 seconds away, the next heap search 27 seconds. */
+    restorePointers();
+    if (resumed) {
+      assert.equal((await pointerlessEngine.detect(pointerless.game, true)).target.id, 1, 'Returning to CK3 finds the new window on the first poll.');
+      assert.equal(heapSearches, 2);
+    } else {
+      polls = await pollsUntilFound();
+      assert.ok(polls <= 5, `The new window is found within seconds (${polls} polls).`);
+    }
+    await pointerlessEngine.setEnabled(false);
+  }
+  assert.equal(pointerless.process.writeCalls.length, 0);
+
+  /* Setup reads and hashes all of ck3.exe. A setup that cannot succeed must not do that on
+     every poll. */
+  const unsupported = liveFixture();
+  let executableReads = 0;
+  let setupTime = 10_000;
+  let catalogError = new Error('A mod descriptor is missing.');
+  const failingEngine = new LiveGameEngine({ process: unsupported.process, readFile: async () => { executableReads += 1; return unsupported.pe.buffer; }, now: () => setupTime });
+  failingEngine.loadCatalog = async () => { if (catalogError) throw catalogError; return unsupported.catalog; };
+  await failingEngine.setEnabled(true);
+  const pollFor = async (seconds) => {
+    const before = executableReads;
+    for (let second = 0; second < seconds; second += 1) { await assert.rejects(failingEngine.detect(unsupported.game), /mod descriptor is missing/); setupTime += 1000; }
+    return executableReads - before;
+  };
+  for (const pause of [5, 10, 20, 40, 60, 60, 60]) assert.equal(await pollFor(pause), 1, `A failing setup is tried once in ${pause} seconds. The pause grows to a minute and no further.`);
+  let readsBefore = executableReads;
+  await assert.rejects(failingEngine.detect(unsupported.game), /mod descriptor is missing/);
+  assert.equal(await pollFor(30), 0, 'The minute is not over.');
+  await assert.rejects(failingEngine.detect(unsupported.game, true), /mod descriptor is missing/);
+  assert.equal(executableReads, readsBefore + 2, 'Returning to CK3 tries again at once.');
+  assert.equal(await pollFor(5), 0);
+  assert.equal(await pollFor(1), 1, 'It also starts with the shortest pause again.');
+  readsBefore = executableReads;
+  await assert.rejects(failingEngine.import(unsupported.game), /mod descriptor is missing/);
+  assert.equal(executableReads, readsBefore + 1, 'An explicit import never waits.');
+  readsBefore = executableReads;
+  await assert.rejects(failingEngine.detect({ ...unsupported.game, pid: unsupported.game.pid + 1 }), /mod descriptor is missing/);
+  assert.equal(executableReads, readsBefore + 1, 'A restarted CK3 is a fresh start.');
+  await failingEngine.setEnabled(false);
+  await failingEngine.setEnabled(true);
+  readsBefore = executableReads;
+  await assert.rejects(failingEngine.detect(unsupported.game), /mod descriptor is missing/);
+  assert.equal(executableReads, readsBefore + 1, 'Turning the link off and on starts fresh.');
+  catalogError = null;
+  assert.equal((await failingEngine.import(unsupported.game)).target.id, 1);
+  assert.equal((await failingEngine.detect(unsupported.game)).target.id, 1, 'Polling resumes as soon as setup succeeds.');
+  assert.equal(unsupported.process.handles.size, 0);
+
+  /* Most failures pass quickly, for example while a mod is being updated. */
+  await failingEngine.setEnabled(false);
+  await failingEngine.setEnabled(true);
+  catalogError = new Error('A mod descriptor is missing.');
+  await assert.rejects(failingEngine.detect(unsupported.game), /mod descriptor is missing/);
+  catalogError = null;
+  let secondsLost = 0;
+  while (secondsLost < 60) {
+    secondsLost += 1;
+    setupTime += 1000;
+    if (await failingEngine.detect(unsupported.game).then(() => true, () => false)) break;
+  }
+  assert.ok(secondsLost <= 5, `One temporary failure costs seconds, not half a minute (${secondsLost} s).`);
+  await failingEngine.setEnabled(false);
+
   const selection = { id: 'card-1', name: 'Archived Aella', dna: imported.dna.replace('gene_shape_0={ "shape_pos" 103', 'gene_shape_0={ "shape_pos" 211'), modified: 5 };
   const original = fixture.process.dna();
   const prepared = await engine.prepareApply(fixture.game, selection);
@@ -380,5 +519,5 @@ assert.equal(decoded([0x48, 0xc7, 0xc0, 0x78, 0x56, 0x34, 0x12]).size, 7, 'REX.W
     await cachedEngine.setEnabled(false);
     fs.rmSync(cacheDirectory, { recursive: true, force: true });
   }
-  console.log('Live game engine tests passed: PE/RTTI and save-field discovery, no disabled access, target-race refusal, verified writes, rollback, guarded undo, sanitized results, and safe cached sessions.');
+  console.log('Live game engine tests passed: PE/RTTI and save-field discovery, no disabled access, target-race refusal, verified writes, rollback, guarded undo, sanitized results, quiet background polling, and safe cached sessions.');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

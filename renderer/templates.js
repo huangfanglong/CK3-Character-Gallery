@@ -92,7 +92,7 @@ function inspectorMarkup(character, records) {
   records = records || visibleCharacters();
   const recordIndex = records.findIndex((record) => record.id === character.id);
   const tab = ['overview', 'dna', 'notes'].includes(state.quickTab) ? state.quickTab : 'overview';
-  const formatDate = (value) => value ? new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' }).format(new Date(value)) : 'Not recorded';
+  const formatDate = (value) => value && !Number.isNaN(new Date(value).getTime()) ? new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' }).format(new Date(value)) : 'Not recorded';
   const variants = `<div class="variant-strip"><div class="variant-heading"><span>PORTRAIT VARIANTS</span><button data-action="add-variant">${icon('plus')} Add variant</button></div><div class="variant-row">${variantCount ? Array.from({ length: variantCount }, (_, index) => `<button class="variant-thumb ${state.focusContext === 'variant' && state.selectedVariantIndex === index ? 'selected' : ''}" data-variant="${index}" aria-label="Select portrait variant ${index + 1}">${portraitMarkup(character, 'thumb', index)}<span>${String(index + 1).padStart(2, '0')}</span></button>`).join('') : '<p class="variant-empty">No portrait variants yet</p>'}</div></div>`;
   const overview = `${variants}<dl class="quick-metadata"><div><dt>Collection</dt><dd>${escapeHtml(state.activeGallery)}</dd></div><div><dt>Created</dt><dd>${formatDate(character.created)}</dd></div><div><dt>Modified</dt><dd>${formatDate(character.modified)}</dd></div><div><dt>Portraits</dt><dd>${variantCount}</dd></div></dl>`;
   const dna = `<section class="quick-dna-view"><div class="section-heading"><span>DNA SEQUENCE</span><span>${character.dna?.length || 0} CHARACTERS</span></div>${character.dna ? `<pre class="quick-dna">${escapeHtml(character.dna)}</pre>` : '<div class="quick-empty"><p>No DNA has been added to this record.</p><button class="outline-button" data-action="open-dna">Open DNA workbench</button></div>'}</section>`;
@@ -127,6 +127,7 @@ function mainMarkup(characters) {
   const archiveIndex = state.allGalleries ? 'ALL' : String(state.galleries.findIndex((gallery) => gallery.name === state.activeGallery) + 1).padStart(2, '0');
   const renameActive = !state.allGalleries && !state.preview && state.galleryRenameSource === state.activeGallery;
   const editableGallery = !state.allGalleries && !state.preview;
+  const sample = state.preview && !state.libraryError;
   const titleMarkup = renameActive
     ? `<h1 class="gallery-title"><input id="gallery-name-input" class="gallery-title-input" maxlength="${MAX_COLLECTION_NAME_LENGTH}" value="${escapeHtml(galleryLabel)}" aria-label="Collection name" aria-describedby="gallery-rename-hint" autocomplete="off" spellcheck="false" /></h1>`
     : `<h1 class="gallery-title">${editableGallery ? `<button type="button" class="gallery-title-button" data-action="edit-gallery-title" title="Rename collection" aria-label="Rename collection ${escapeHtml(galleryLabel)}"><span>${escapeHtml(galleryLabel)}</span>${icon('edit')}</button>` : escapeHtml(galleryLabel)}</h1>`;
@@ -136,8 +137,8 @@ function mainMarkup(characters) {
   return `<main class="main-content ${comparisonRecords().length ? 'has-comparison' : ''}"><div class="ambient-aura" aria-hidden="true"></div>
     <header class="topbar"><div class="breadcrumbs"><button class="icon-button sidebar-open" data-action="toggle-sidebar" aria-label="Open navigation">${icon('list')}</button><span>ARCHIVE</span><i>/</i><strong>${escapeHtml(galleryLabel)}</strong></div></header>
     ${state.startupWarning ? `<div class="archive-warning" role="status">${icon('warning')}<span>${escapeHtml(state.startupWarning)}</span></div>` : ''}
-    ${state.preview ? `<div class="preview-banner"><span><b>PREVIEW COLLECTION</b> This is a visual sample of the new archive experience.</span><button data-action="start-blank">Start with an empty gallery ${icon('arrow')}</button></div>` : ''}
-    <section class="archive-heading"><div><p class="eyebrow">${state.preview ? 'DESIGN PREVIEW' : 'CHARACTER ARCHIVE'} / ${archiveIndex}</p>${titleMarkup}${subtitleMarkup}</div><button class="new-record heading-new" data-action="new-character">${icon('plus')} New character</button></section>
+    ${sample ? `<div class="preview-banner"><span><b>PREVIEW COLLECTION</b> This is a visual sample of the new archive experience.</span><button data-action="start-blank">Start with an empty gallery ${icon('arrow')}</button></div>` : ''}
+    <section class="archive-heading"><div><p class="eyebrow">${sample ? 'DESIGN PREVIEW' : 'CHARACTER ARCHIVE'} / ${archiveIndex}</p>${titleMarkup}${subtitleMarkup}</div><button class="new-record heading-new" data-action="new-character">${icon('plus')} New character</button></section>
     <section class="library-toolbar" aria-label="Current view"><div class="view-label">${icon('grid')}<strong>${viewLabel}</strong><span>${characters.length}</span></div><div class="view-hint">${state.query ? `Matching “${escapeHtml(state.query)}”` : 'Select a portrait for Quick Look'}<span>↗</span></div></section>
     ${state.view === 'table' ? `<section class="table-view"><div class="table-header"><span>PORTRAIT</span><span>CHARACTER</span><span>TAGS</span><span>STATUS</span><span></span></div>${characters.length ? characters.map(tableMarkup).join('') : emptyResultsMarkup()}</section>` : `<section class="card-grid ${state.view === 'compact' ? 'compact' : ''} ${state.livingContact ? 'living' : ''}">${characters.length ? characters.map((character, index) => cardMarkup(character, index, characters.length > 1 && !state.allGalleries && !state.preview && !state.batchMode)).join('') : emptyResultsMarkup()}</section>`}
     <footer class="archive-footer"><span><span class="keyboard-dot"></span> Paste an in-game screenshot or a CK3 DNA anywhere to add an entry</span>></footer>
@@ -158,5 +159,6 @@ function filterPanelMarkup(matchCount) {
 }
 
 function emptyResultsMarkup() {
+  if (state.libraryError) return `<div class="empty-results" role="alert"><span>⌁</span><h2>Your archive could not be opened</h2><p>Another program may be using it, or an entry may be damaged. Until it opens, nothing is saved, so your characters cannot be overwritten.</p><p>${escapeHtml(state.libraryError)}</p><button class="outline-button" data-action="open-library">Try again</button></div>`;
   return `<div class="empty-results"><span>⌁</span><h2>No faces found</h2><p>Try another name or clear the filters.</p><button class="outline-button" data-action="clear-search">Clear search and filters</button></div>`;
 }

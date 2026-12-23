@@ -10,10 +10,15 @@ const { validateCaptureVideo } = require('../electron/capture-video.cjs');
 const electron = require('electron');
 const debuggingPort = 10000 + Math.floor(Math.random() * 50000);
 const smokeDataDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'ck3-renderer-smoke-'));
-fs.writeFileSync(path.join(smokeDataDirectory, 'galleries.json'), '{ "broken": ');
+const smokeProfileDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'ck3-renderer-profile-'));
+/* Another program can hold the archive while the app starts. A folder of the same name makes
+   that read fail for real. */
+const archiveFile = path.join(smokeDataDirectory, 'galleries.json');
+fs.mkdirSync(archiveFile);
 const electronEnvironment = { ...process.env, CK3_GALLERY_TEST_DATA_DIRECTORY: smokeDataDirectory };
 delete electronEnvironment.ELECTRON_RUN_AS_NODE;
-const child = spawn(electron, ['.', `--remote-debugging-port=${debuggingPort}`], {
+/* A profile of its own, so a gallery that is already open does not answer instead. */
+const child = spawn(electron, ['.', `--remote-debugging-port=${debuggingPort}`, `--user-data-dir=${smokeProfileDirectory}`], {
   cwd: path.join(__dirname, '..'),
   env: electronEnvironment,
   stdio: 'ignore',
@@ -60,10 +65,13 @@ function isCoherentLimitedColor(color) {
   return [1, 6].some((value) => color.matrix === value && color.transfer === value && color.primaries === value);
 }
 
-function cleanup() {
+/* Windows can hold the profile for a moment after the app has ended. rmSync would not wait. */
+async function cleanup() {
   if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
   else child.kill();
-  try { fs.rmSync(smokeDataDirectory, { recursive: true, force: true }); } catch {}
+  for (const directory of [smokeDataDirectory, smokeProfileDirectory]) {
+    try { await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
+  }
 }
 
 async function getPage() {
@@ -131,17 +139,32 @@ async function main() {
       }
     }
   };
+  const describeLibrary = "({ready:state.libraryReady,heading:document.querySelector('.empty-results h2')?.textContent||'',retry:Boolean(document.querySelector('.empty-results [data-action=open-library]')),sample:Boolean(document.querySelector('.preview-banner'))||state.galleries.some(gallery=>gallery.name===window.demoLibrary.name),cards:document.querySelectorAll('.character-card').length,dockSyncs:window.__smokeDockSyncs})";
+  const mustBeClosed = (library, reason) => {
+    if (library.ready || !library.heading.includes('could not be opened') || !library.retry || library.sample || library.cards) throw new Error(`${reason} did not end in a clear message (${JSON.stringify(library)}).`);
+  };
+  /* Waits as long as a slow computer needs. If the app does not get there, the next check says why. */
+  const until = async (condition) => {
+    const deadline = Date.now() + 15_000;
+    while (!await evaluate(`Boolean(${condition})`).catch(() => false) && Date.now() < deadline) await delay(25);
+  };
   const foregroundPage = () => command('Page.bringToFront');
   await foregroundPage();
   await command('Emulation.setFocusEmulationEnabled', { enabled: true });
   await command('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
-  await delay(1000);
-  const firstLaunchConsent = JSON.parse(await evaluate("JSON.stringify({dialog:Boolean(document.querySelector('.live-link-consent[role=dialog]')),pending:state.liveLinkConsentPending,decision:state.gameDockPreferences.liveLink.decision,enabled:state.gameDockPreferences.liveLink.enabled,focus:document.activeElement?.dataset.action,title:document.querySelector('#live-link-title')?.textContent})"));
+  await until('state.libraryError || state.libraryReady');
+  mustBeClosed(JSON.parse(await evaluate(`JSON.stringify(${describeLibrary})`)), 'An archive in use at the start');
+  fs.rmdirSync(archiveFile);
+  fs.writeFileSync(archiveFile, '{ "broken": ');
+  await evaluate("document.querySelector('[data-action=open-library]').click()");
+  await until("document.querySelector('.live-link-consent')");
+  const firstLaunchConsent = JSON.parse(await evaluate("JSON.stringify({dialog:Boolean(document.querySelector('.live-link-consent[role=dialog]')),pending:state.liveLinkConsentPending,decision:state.gameDockPreferences.liveLink.decision,enabled:state.gameDockPreferences.liveLink.enabled,focus:document.activeElement?.dataset.action,title:document.querySelector('#live-link-title')?.textContent,permissions:document.querySelector('.live-link-permissions')?.textContent})"));
   if (!firstLaunchConsent.dialog || !firstLaunchConsent.pending || firstLaunchConsent.decision !== 'undecided' || firstLaunchConsent.enabled || firstLaunchConsent.focus !== 'live-link-accept' || !firstLaunchConsent.title) throw new Error(`First launch did not present focused Live Game Link consent (${JSON.stringify(firstLaunchConsent)}).`);
+  if (!/once a second.*reads the game’s memory/.test(firstLaunchConsent.permissions) || !/Writes only when you choose Apply or Undo/.test(firstLaunchConsent.permissions)) throw new Error(`The consent dialog does not say how CK3 is accessed (${firstLaunchConsent.permissions}).`);
   const guardedConsent = JSON.parse(await evaluate("(()=>{document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));document.dispatchEvent(new KeyboardEvent('keydown',{key:'n',ctrlKey:true,bubbles:true,cancelable:true}));document.querySelector('[data-menu=file]').click();document.querySelector('.main-content').click();return JSON.stringify({consent:Boolean(document.querySelector('.live-link-consent')),pending:state.liveLinkConsentPending,newCharacter:Boolean(document.querySelector('#modal-name')),menu:state.activeMenu,decision:state.gameDockPreferences.liveLink.decision});})()"));
   if (!guardedConsent.consent || !guardedConsent.pending || guardedConsent.newCharacter || guardedConsent.menu || guardedConsent.decision !== 'undecided') throw new Error(`Consent was bypassed by Escape, Ctrl+N, or outside interaction (${JSON.stringify(guardedConsent)}).`);
   await evaluate("(()=>{const button=document.querySelector('[data-action=live-link-decline]');button.focus();button.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));})()");
-  for (let attempt = 0; attempt < 40 && await evaluate('state.liveLinkConsentPending'); attempt += 1) await delay(25);
+  await until('!state.liveLinkConsentPending');
   const declinedConsent = JSON.parse(await evaluate("JSON.stringify({dialog:Boolean(document.querySelector('.live-link-consent')),pending:state.liveLinkConsentPending,preferences:state.gameDockPreferences.liveLink})"));
   const persistedDecline = await evaluate("window.galleryDesktop.getGameDockPreferences().then(preferences=>preferences.liveLink)");
   if (declinedConsent.dialog || declinedConsent.pending || declinedConsent.preferences.decision !== 'declined' || declinedConsent.preferences.enabled || persistedDecline.decision !== 'declined' || persistedDecline.enabled) throw new Error(`Declining first-run consent was not remembered (${JSON.stringify({ ...declinedConsent, persistedDecline })}).`);
@@ -149,11 +172,11 @@ async function main() {
   const fileToggle = await evaluate("document.querySelector('.chrome-menu [data-action=toggle-live-link]')?.textContent.trim()");
   if (fileToggle !== 'Live Game Link: Off') throw new Error(`File menu did not expose the disabled Live Game Link setting (${fileToggle}).`);
   await evaluate("document.querySelector('.chrome-menu [data-action=toggle-live-link]').click()");
-  for (let attempt = 0; attempt < 40 && !await evaluate('state.gameDockPreferences.liveLink.enabled'); attempt += 1) await delay(25);
+  await until('state.gameDockPreferences.liveLink.enabled');
   const enabledConsent = JSON.parse(await evaluate("JSON.stringify({dialog:Boolean(document.querySelector('.live-link-consent')),pending:state.liveLinkConsentPending,preferences:state.gameDockPreferences.liveLink,label:(document.querySelector('[data-menu=file]').click(),document.querySelector('.chrome-menu [data-action=toggle-live-link]')?.textContent.trim())})"));
   if (enabledConsent.dialog || enabledConsent.pending || enabledConsent.preferences.decision !== 'enabled' || !enabledConsent.preferences.enabled || enabledConsent.label !== 'Live Game Link: On') throw new Error(`File toggle re-prompted or failed to enable Live Game Link (${JSON.stringify(enabledConsent)}).`);
   await evaluate("document.querySelector('.chrome-menu [data-action=toggle-live-link]').click()");
-  for (let attempt = 0; attempt < 40 && await evaluate('state.gameDockPreferences.liveLink.enabled'); attempt += 1) await delay(25);
+  await until('!state.gameDockPreferences.liveLink.enabled');
   const disabledAgain = JSON.parse(await evaluate("JSON.stringify({dialog:Boolean(document.querySelector('.live-link-consent')),preferences:state.gameDockPreferences.liveLink})"));
   if (disabledAgain.dialog || disabledAgain.preferences.decision !== 'enabled' || disabledAgain.preferences.enabled) throw new Error(`File toggle did not disable Live Game Link without another consent prompt (${JSON.stringify(disabledAgain)}).`);
   const templateEscapeState = JSON.parse(await evaluate(`(()=>{const previousCapture=state.captureSession;const previousModal=state.modal;state.captureSession={sources:[{id:'source" data-smoke-xss="source',name:'<img data-smoke-xss="name" src=x>',thumbnail:'x" onerror="window.__smokeTemplateXss=1'}],selectedSourceId:'',phase:'select-source',shortcut:'CommandOrControl+Alt+G',loopSearchSeconds:5,error:'',galleryName:state.activeGallery,characterId:''};renderLiveCaptureModal();const image=document.querySelector('.capture-source img');const result={onerror:image?.hasAttribute('onerror'),injected:document.querySelectorAll('[data-smoke-xss]').length,name:document.querySelector('.capture-source span')?.textContent};state.captureSession=previousCapture;state.modal=previousModal;render('modal');return JSON.stringify(result)})()`));
@@ -189,7 +212,7 @@ async function main() {
     const preview=()=>{state.previewArchive=[{name:'Default',characters:[]},{name:'Empty Keep',characters:[]}];state.galleries=[{name:window.demoLibrary.name,characters:window.demoLibrary.characters.map(character=>({...character,images:[]}))}];state.preview=true;state.activeGallery=window.demoLibrary.name;resetSelection();render();};
     preview();showGalleryModal();document.querySelector('#modal-gallery-name').value='First Collection';document.querySelector('[data-action=create-gallery]').click();await wait('Collection created');
     results.collection={preview:state.preview,names:state.galleries.map(gallery=>gallery.name)};
-    preview();showImportModal(${JSON.stringify(previewImportFolder)},'Imported First Run');document.querySelector('[data-action=create-import]').click();await wait('Collection imported');
+    preview();showImportModal(${JSON.stringify(previewImportFolder)},'Imported First Run');const importButton=document.querySelector('[data-action=create-import]');importButton.click();importButton.click();await wait('Collection imported');
     results.imported={preview:state.preview,names:state.galleries.map(gallery=>gallery.name),records:state.galleries.map(gallery=>gallery.characters.map(character=>character.name))};
     results.saved=(await window.galleryDesktop.load()).galleries.map(gallery=>({name:gallery.name,records:gallery.characters.map(character=>character.name)}));
     return JSON.stringify(results);
@@ -198,9 +221,45 @@ async function main() {
   if (firstRunWrites.collection.names.join(',') !== 'Default,Empty Keep,First Collection') throw new Error(`First collection creation discarded real empty collections or imported demo data (${JSON.stringify(firstRunWrites.collection)}).`);
   if (firstRunWrites.imported.names.join(',') !== 'Default,Empty Keep,Imported First Run' || firstRunWrites.imported.records.flat().includes('Demo')) throw new Error(`First import did not use the real empty archive (${JSON.stringify(firstRunWrites.imported)}).`);
   if (firstRunWrites.saved.map((gallery) => gallery.name).join(',') !== 'Default,Empty Keep,Imported First Run' || firstRunWrites.saved.some((gallery) => gallery.name === 'The Court of Oddities')) throw new Error(`Preview writes persisted the wrong archive (${JSON.stringify(firstRunWrites.saved)}).`);
+  /* Leaving the preview after making the first record saves an archive without that record, so its recovery copy must go too. */
+  const firstRunRecovery = JSON.parse(await evaluate("JSON.stringify({warning:state.startupWarning,banner:Boolean(document.querySelector('.archive-warning'))})"));
+  if (fs.readdirSync(smokeDataDirectory).some((entry) => entry.startsWith('galleries.json.corrupt-')) || firstRunRecovery.warning || firstRunRecovery.banner) throw new Error(`A save that removed an earlier record kept its recovery copy (${JSON.stringify(firstRunRecovery)}).`);
   await evaluate('state.preview=false');
   const storedFavorites = JSON.parse(await evaluate(`(()=>{const key='ck3-favorites';const original=localStorage.getItem(key);let result;try{localStorage.setItem(key,'{ malformed');const malformed=[...readStoredFavorites()];localStorage.setItem(key,JSON.stringify(['kept',17,null,false,'also-kept']));const mixed=[...readStoredFavorites()];result={malformed,mixed};}finally{if(original===null)localStorage.removeItem(key);else localStorage.setItem(key,original);}return JSON.stringify({...result,restored:localStorage.getItem(key)===original});})()`));
   if (storedFavorites.malformed.length || storedFavorites.mixed.join(',') !== 'kept,also-kept' || !storedFavorites.restored) throw new Error(`Stored favorites were not parsed defensively (${JSON.stringify(storedFavorites)}).`);
+  /* The same for an archive with records. Whatever the user does next, they must survive. */
+  const archiveText = fs.readFileSync(archiveFile, 'utf8');
+  const openAgain = (prepare) => evaluate(`(async()=>{const original={normalizedCharacter,syncGameDockLibrary};window.__smokeDockSyncs=0;syncGameDockLibrary=()=>{window.__smokeDockSyncs+=1;};${prepare}try{state.libraryReady=false;await openLibrary();return JSON.stringify(${describeLibrary});}finally{({normalizedCharacter,syncGameDockLibrary}=original);}})()`).then(JSON.parse);
+  fs.rmSync(archiveFile);
+  fs.mkdirSync(archiveFile);
+  const unreadable = await openAgain('');
+  mustBeClosed(unreadable, 'An unreadable archive');
+  if (unreadable.dockSyncs) throw new Error('The dock was told that every collection is gone and would forget its destination.');
+  fs.rmdirSync(archiveFile);
+  fs.writeFileSync(archiveFile, archiveText);
+  mustBeClosed(await openAgain("normalizedCharacter=()=>{throw new TypeError('synthetic odd record');};"), 'A record that cannot be shown');
+  const refused = JSON.parse(await evaluate(`(async()=>{
+    const created=await createCharacterRecord({name:'Would replace the archive'}).then(()=>'created',error=>error.message);
+    await saveLibraryWithToast();
+    return JSON.stringify({created,toast:document.querySelector('.toast')?.textContent||'',characters:state.galleries.flatMap(gallery=>gallery.characters).length});
+  })()`));
+  if (!refused.created.includes('could not be saved') || !refused.toast.includes('Nothing was saved') || refused.characters) throw new Error(`A gallery without its archive accepted a change (${JSON.stringify(refused)}).`);
+  if (fs.readFileSync(archiveFile, 'utf8') !== archiveText) throw new Error('A gallery that never opened its archive has replaced it.');
+  const reopened = JSON.parse(await evaluate(`(async()=>{
+    const sync=syncGameDockLibrary;window.__smokeDockSyncs=0;syncGameDockLibrary=()=>{window.__smokeDockSyncs+=1;return sync();};
+    const retry=document.querySelector('[data-action=open-library]');retry.click();retry.click();
+    const deadline=Date.now()+5000;while(!state.libraryReady&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,20));
+    await new Promise(resolve=>setTimeout(resolve,150));
+    const records=state.galleries.map(gallery=>gallery.name+':'+gallery.characters.map(character=>character.name)).join(' ');
+    state.galleries[0].name='Unsaved change';await openLibrary();const keptChange=state.galleries[0].name==='Unsaved change';state.galleries[0].name='Default';
+    syncGameDockLibrary=sync;state.activeGallery='Imported First Run';render();
+    return JSON.stringify({...${describeLibrary},preview:state.preview,records,keptChange});
+  })()`));
+  if (!reopened.ready || reopened.preview || reopened.heading || reopened.cards !== 1 || reopened.records !== 'Default: Empty Keep: Imported First Run:Imported Record') throw new Error(`Try again did not bring the archive back (${JSON.stringify(reopened)}).`);
+  if (reopened.dockSyncs !== 1 || !reopened.keptChange) throw new Error(`An open gallery loaded its archive again and could drop unsaved changes (${JSON.stringify(reopened)}).`);
+  fs.writeFileSync(archiveFile, '[]');
+  const firstOfAll = await evaluate(`(async()=>{state.libraryReady=false;await openLibrary();const sample=state.preview;await createCharacterRecord({name:'First of all',select:false});return sample&&document.querySelector('.card-grid').textContent.includes('First of all');})()`);
+  if (!firstOfAll || !fs.readFileSync(archiveFile, 'utf8').includes('First of all')) throw new Error('The first character of an empty archive was not kept.');
   fs.rmSync(smokeDataDirectory, { recursive: true, force: true });
   fs.writeFileSync(smokeDataDirectory, 'blocked archive directory');
   if ((await evaluate('saveLibrary()')) !== false) throw new Error('Archive save failure was not reported to the renderer.');
@@ -347,13 +406,133 @@ async function main() {
       throw new Error(`Jumping to the bottom of the ${view} view changed the scroll range (${JSON.stringify(jump)}).`);
     }
   }
-  await evaluate("getGallery().characters=window.__opticalOriginalCharacters;state.visibleLimit=48;state.view='cards';render()");
+  /* Only 48 of these cards are real; the others are placeholders without an ID. They are
+     invisible and inert, so a pointer above one reports the grid, as in a gap between cards.
+     149 is a prime number, which leaves the last row short with any number of columns. */
+  const lazyReorder = await evaluate(`(async () => {
+    const gallery = getGallery();
+    gallery.characters = gallery.characters.slice(0, 149);
+    const previous = { sort: state.sort, sortMode: gallery.sortMode };
+    const results = [];
+    for (const place of ['second', 'gap', 'placeholder', 'end', 'start', 'redrawn']) {
+      state.sort = 'recent';
+      state.view = 'cards';
+      state.visibleLimit = 48;
+      render();
+      const main = document.querySelector('.main-content');
+      main.scrollTo({ top: 0, behavior: 'instant' });
+      const before = visibleCharacters().map(character => character.id);
+      const cards = [...document.querySelectorAll('.character-card')];
+      const saves = window.__smokeSaveCount || 0;
+      const dataTransfer = new DataTransfer();
+      const grid = document.querySelector('.card-grid');
+      const slots = [...grid.children].map(slot => slot.getBoundingClientRect());
+      const left = slots.findIndex((slot, index) => slot.top > slots[0].bottom && slots[index + 1].top === slot.top);
+      const lastColumn = Math.max(...slots.map(slot => slot.right));
+      /* 'end' is the empty space beside the last card, close below a card of the row above. */
+      const [dropTarget, clientX, clientY, index] = {
+        second: [cards[1], slots[1].right - 2, slots[1].top + slots[1].height / 2, 1],
+        gap: [grid, slots[left].right + 4, slots[left].top + 40, left],
+        placeholder: [grid, slots[90].left + 20, slots[90].bottom - 5, 90],
+        end: [grid, lastColumn - 20, slots.at(-1).top + 20, 148],
+        start: [cards[0], slots[0].left + 20, slots[0].top + 20, 0],
+        redrawn: [grid, slots[90].left + 20, slots[90].bottom - 5, 90],
+      }[place];
+      const at = { bubbles: true, cancelable: true, dataTransfer, clientX, clientY };
+      cards[0].dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer }));
+      dropTarget.dispatchEvent(new DragEvent('dragover', at));
+      /* Another card slides under the resting pointer. An unanswered dragenter cancels the drop. */
+      const welcome = !cards[3].dispatchEvent(new DragEvent('dragenter', at));
+      /* The next batch loads before the pointer moves again. The move must stay on screen. */
+      if (place === 'redrawn') { state.visibleLimit += 48; render(); }
+      const kept = place !== 'redrawn' || (grid.children[index] === cards[0] && cards[0].classList.contains('dragging') && grid.classList.contains('is-reordering'));
+      dropTarget.dispatchEvent(new DragEvent('drop', at));
+      cards[0].dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer }));
+      await new Promise(resolve => setTimeout(resolve, 60));
+      const shown = [...document.querySelector('.card-grid').children];
+      /* A file dragged over the list afterwards has nothing to do with the finished move. */
+      const file = new DataTransfer();
+      file.items.add(new File(['text'], 'note.txt'));
+      const ignored = ['dragenter', 'dragover', 'drop'].map(type => shown[20].dispatchEvent(new DragEvent(type, { ...at, dataTransfer: file }))).every(Boolean);
+      results.push({ place, index, welcome, kept, ignored, rendered: shown.filter(slot => slot.matches('.character-card')).length, sameCard: shown[index] === cards[0], before, visible: visibleCharacters().map(character => character.id),
+        stored: gallery.characters.map(character => character.id), sort: state.sort, saves: (window.__smokeSaveCount || 0) - saves });
+    }
+    /* A redraw can take the dragged card off the page. The drag still has to end with it. */
+    const removed = document.querySelector('.character-card');
+    removed.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() }));
+    removed.remove();
+    removed.dispatchEvent(new DragEvent('dragend', { bubbles: true }));
+    const ended = reorderSession === null;
+    state.sort = previous.sort;
+    if (previous.sortMode === undefined) delete gallery.sortMode; else gallery.sortMode = previous.sortMode;
+    return { ended, results };
+  })()`);
+  if (!lazyReorder.ended) throw new Error('A drag did not end because its card had left the page.');
+  for (const { place, index, welcome, kept, ignored, rendered, sameCard, before, visible, stored, sort, saves } of lazyReorder.results) {
+    if (!welcome) throw new Error(`The browser would cancel a drop while the other cards are still moving (${place}).`);
+    if (!kept) throw new Error('A redraw during a drag put the card back while the user still held it.');
+    const [moved, ...others] = before;
+    const expected = [...others.slice(0, index), moved, ...others.slice(index)];
+    if (!sameCard || rendered !== (place === 'redrawn' ? 96 : Math.max(48, index + 1))) throw new Error(`A dropped card is not drawn where it was dropped (${JSON.stringify({ place, index, rendered, sameCard })}).`);
+    if (!ignored) throw new Error(`A file dragged over the list after a move was treated as that move (${place}).`);
+    if (before.length !== 149 || JSON.stringify(visible) !== JSON.stringify(expected)) {
+      throw new Error(`Dragging a card in a partly loaded collection did not put it where it was dropped (${JSON.stringify({ place, index, landed: visible.indexOf(moved), rendered, before: before.slice(0, 5), visible: visible.slice(0, 5) })}).`);
+    }
+    const saved = place === 'start' ? sort === 'recent' && saves === 0 : sort === 'custom' && saves === 1 && JSON.stringify(stored) === JSON.stringify(expected);
+    if (!saved) throw new Error(`A dropped card was not saved exactly once, or a drop in place was saved (${JSON.stringify({ place, sort, saves })}).`);
+  }
+  /* Real mouse input, because only the browser knows what lies under the pointer: the dock and
+     the comparison bar cover part of the empty space below the cards. The last row is full. */
+  let dragData = null;
+  const onDrag = ({ data }) => { const { method, params } = JSON.parse(data); if (method === 'Input.dragIntercepted') dragData = params.data; };
+  socket.addEventListener('message', onDrag);
+  await command('Input.setInterceptDrags', { enabled: true });
+  for (const [target, accepted] of [['[data-action="filters"]', false], ['#search-input', false], ['.comparison-chip', false], ['.archive-footer', true], ['.main-content', true]]) {
+    const plan = await evaluate(`(async () => {
+      const gallery = getGallery();
+      const columns = getComputedStyle(document.querySelector('.card-grid')).gridTemplateColumns.split(' ').length;
+      gallery.characters = Array.from({ length: columns * 2 }, (_, index) => ({ id: 'drop-' + index, name: 'Drop ' + index, images: [], dna: '', tags: [], created: index + 1, modified: index + 1 }));
+      state.sort = 'recent';
+      state.comparisonIds = ${JSON.stringify(target)} === '.comparison-chip' ? ['drop-0', 'drop-1'] : [];
+      state.comparisonExpanded = false;
+      render();
+      const main = document.querySelector('.main-content');
+      main.scrollTo({ top: main.scrollHeight, behavior: 'instant' });
+      await new Promise(resolve => setTimeout(resolve, 350));
+      const middle = (element) => { const rect = element.getBoundingClientRect(); return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }; };
+      const to = ${JSON.stringify(target)} === '.main-content'
+        ? { x: main.getBoundingClientRect().left + 8, y: middle(document.querySelector('.command-dock')).y }
+        : middle(document.querySelector(${JSON.stringify(target)}));
+      return { from: middle([...document.querySelectorAll('.character-card')][columns]), to, moved: columns, hit: Boolean(document.elementFromPoint(to.x, to.y)?.closest(${JSON.stringify(target)})),
+        before: visibleCharacters().map(character => character.id), saves: window.__smokeSaveCount || 0 };
+    })()`);
+    const { from, to } = plan;
+    const mouse = (type, point, buttons) => command('Input.dispatchMouseEvent', { type, ...point, button: 'left', buttons, clickCount: 1 });
+    const drag = (type, point) => command('Input.dispatchDragEvent', { type, ...point, data: dragData });
+    dragData = null;
+    await mouse('mousePressed', from, 1);
+    for (let step = 1; step <= 10 && !dragData; step += 1) { await mouse('mouseMoved', { x: from.x + step * 4, y: from.y }, 1); await delay(20); }
+    if (!dragData || !plan.hit) throw new Error(`The drag to ${target} could not be tested (${JSON.stringify({ started: Boolean(dragData), ...plan })}).`);
+    await drag('dragEnter', from);
+    for (let step = 1; step <= 6; step += 1) await drag('dragOver', { x: from.x + (to.x - from.x) * step / 6, y: from.y + (to.y - from.y) * step / 6 });
+    await drag('drop', to);
+    await mouse('mouseReleased', to, 0);
+    await delay(60);
+    const dropped = await evaluate("({visible:visibleCharacters().map(character=>character.id),sort:state.sort,saves:window.__smokeSaveCount||0,dragging:Boolean(reorderSession)})");
+    const expected = plan.before.filter((_id, index) => !accepted || index !== plan.moved).concat(accepted ? plan.before[plan.moved] : []);
+    if (JSON.stringify(dropped.visible) !== JSON.stringify(expected) || dropped.saves - plan.saves !== Number(accepted) || dropped.sort !== (accepted ? 'custom' : 'recent') || dropped.dragging) {
+      throw new Error(`A card dropped on ${target} was ${accepted ? 'not moved to the end' : 'moved, although nothing there takes cards'} (${JSON.stringify({ expected, ...dropped })}).`);
+    }
+  }
+  await command('Input.setInterceptDrags', { enabled: false });
+  socket.removeEventListener('message', onDrag);
+  await evaluate("state.comparisonIds=[];state.sort='recent';delete getGallery().sortMode;getGallery().characters=window.__opticalOriginalCharacters;state.visibleLimit=48;state.view='cards';render()");
   const restrainedArchiveChrome = JSON.parse(await evaluate("(()=>{const status=document.querySelector('.card-status');return JSON.stringify({subtitle:document.querySelector('.heading-subtitle')?.textContent.trim(),forbiddenCopy:document.querySelector('.main-content').textContent.includes('A living collection of faces & DNA')||document.querySelector('.main-content').textContent.includes('A visual sample library'),statusText:status?.textContent.trim(),statusLabel:status?.getAttribute('aria-label'),statusTitle:status?.title,topbarBorder:getComputedStyle(document.querySelector('.topbar')).borderBottomWidth})})()"));
   if (!/^\d+ characters$/.test(restrainedArchiveChrome.subtitle) || restrainedArchiveChrome.forbiddenCopy || restrainedArchiveChrome.statusText || !restrainedArchiveChrome.statusLabel || restrainedArchiveChrome.statusTitle !== restrainedArchiveChrome.statusLabel || restrainedArchiveChrome.topbarBorder !== '0px') throw new Error(`Restrained archive labels or seamless sticky header regressed (${JSON.stringify(restrainedArchiveChrome)}).`);
-  await evaluate("state.galleries.push({name:'Second Archive',characters:[{id:'all-view-second',name:'Zulu record',title:'Second title',images:['all-view.png'],dna:'second dna',tags:['second'],created:3,modified:3}]});document.querySelector('[data-filter=all]').click()");
+  /* An animation is soon over, so look for it in the request that starts it. */
+  const collectionMotionState = JSON.parse(await evaluate("(()=>{state.galleries.push({name:'Second Archive',characters:[{id:'all-view-second',name:'Zulu record',title:'Second title',images:['all-view.png'],dna:'second dna',tags:['second'],created:3,modified:3}]});document.querySelector('[data-filter=all]').click();const shared=document.querySelector('[data-character-id=smoke-base-a]');const entering=document.querySelector('[data-character-id=all-view-second]');const animations=entering.getAnimations();return JSON.stringify({shared:shared.getAnimations().length,entering:animations.length,delay:animations[0]?.effect?.getTiming().delay,indicator:document.querySelector('.collection-active-indicator')?.dataset.visible})})()"));
   const allGalleryState = JSON.parse(await evaluate("JSON.stringify({active:state.allGalleries,heading:document.querySelector('.archive-heading h1')?.textContent,count:document.querySelectorAll('.character-card').length,draggable:document.querySelectorAll('.character-card[draggable=true]').length,selectDisabled:document.querySelector('[data-action=batch-select]')?.disabled,customVisible:sortControlMarkup().includes('Custom'),firstCount:state.galleries[0].characters.length})"));
   if (!allGalleryState.active || allGalleryState.heading !== 'All characters' || allGalleryState.count !== 3 || allGalleryState.draggable || !allGalleryState.selectDisabled || allGalleryState.customVisible) throw new Error(`All characters did not expose a bounded, mutation-safe global view (${JSON.stringify(allGalleryState)}).`);
-  const collectionMotionState = JSON.parse(await evaluate("(()=>{const shared=document.querySelector('[data-character-id=smoke-base-a]');const entering=document.querySelector('[data-character-id=all-view-second]');const animations=entering.getAnimations();return JSON.stringify({shared:shared.getAnimations().length,entering:animations.length,delay:animations[0]?.effect?.getTiming().delay,indicator:document.querySelector('.collection-active-indicator')?.dataset.visible})})()"));
   if (collectionMotionState.shared < 1 || collectionMotionState.entering < 1 || collectionMotionState.delay < 0 || collectionMotionState.indicator !== 'false') throw new Error(`Collection changes did not preserve shared cards and stage new rows (${JSON.stringify(collectionMotionState)}).`);
   await evaluate("state.sort='name';render();document.querySelector('[data-character-id=smoke-base-b]').click();document.querySelector('[data-action=next-character]').click()");
   if ((await evaluate("state.activeId")) !== 'all-view-second' || (await evaluate("state.activeGallery")) !== 'Second Archive') throw new Error('Quick Look did not bind the owning collection while crossing collection boundaries.');
@@ -376,12 +555,16 @@ async function main() {
   const firstName = await evaluate("document.querySelector('.character-card h3').textContent");
   await evaluate("document.querySelector('.character-card').click()");
   if ((await evaluate("document.querySelector('.inspector-title h2')?.textContent")) !== firstName) throw new Error('Inspector did not open the selected character.');
-  await delay(500);
+  await until("!document.querySelector('.quick-sheet')?.getAnimations().length");
   const quickLookState = JSON.parse(await evaluate("JSON.stringify({overlay:Boolean(document.querySelector('.quick-overlay')),role:document.querySelector('.quick-sheet')?.getAttribute('role'),modal:document.querySelector('.quick-sheet')?.getAttribute('aria-modal'),label:document.querySelector('.quick-sheet')?.getAttribute('aria-labelledby'),tabs:document.querySelectorAll('[data-quick-tab]').length,previous:Boolean(document.querySelector('[data-action=previous-character]')),next:Boolean(document.querySelector('[data-action=next-character]')),flight:Boolean(document.querySelector('.portrait-flight'))})"));
   if (!quickLookState.overlay || quickLookState.role !== 'dialog' || quickLookState.modal !== 'true' || !quickLookState.label || quickLookState.tabs !== 3 || !quickLookState.previous || !quickLookState.next || quickLookState.flight) throw new Error(`Quick Look did not expose its dialog contract without a card flight (${JSON.stringify(quickLookState)}).`);
   const quickPresentation = JSON.parse(await evaluate("(()=>{const card=document.querySelector(`[data-character-id=\"${state.activeId}\"] .card-portrait`).getBoundingClientRect();const quick=document.querySelector('.quick-sheet .inspector-portrait').getBoundingClientRect();const size=selector=>parseFloat(getComputedStyle(document.querySelector(selector)).fontSize);return JSON.stringify({cardRatio:card.width/card.height,quickRatio:quick.width/quick.height,cardHeight:card.height,quickHeight:quick.height,body:size('body'),cardTitle:size('.card-info h3'),quickTitle:size('#character-title'),quickTag:size('.quick-sheet .inspector-tags .tag'),quickTab:size('.quick-tabs button'),quickMetadata:size('.quick-metadata dd')});})()"));
   if (Math.abs(quickPresentation.cardRatio - quickPresentation.quickRatio) > .01) throw new Error(`Quick Look portrait framing did not match the card aspect ratio (${JSON.stringify(quickPresentation)}).`);
   if (quickPresentation.body < 14 || quickPresentation.cardTitle < 12 || quickPresentation.quickTitle < 14 || quickPresentation.quickTag < 12 || quickPresentation.quickTab < 13 || quickPresentation.quickMetadata < 13) throw new Error(`Readable type scale was not applied to the library and Quick Look (${JSON.stringify(quickPresentation)}).`);
+  const oddDate = await evaluate("(()=>{const character=getActiveCharacter();const {created}=character;character.created='one day';try{render();return document.querySelector('.quick-metadata')?.textContent;}catch(error){return error.message;}finally{character.created=created;render();}})()");
+  if (!/Created\s*Not recorded/.test(oddDate)) throw new Error(`A record with an unreadable date did not open (${oddDate}).`);
+  const oddImageLink = await evaluate("(()=>{const character=getActiveCharacter();const count=()=>document.querySelectorAll('.character-card').length;const before=count();character.imageUrl={odd:true};try{render();return count()===before?'':'cards are missing';}catch(error){return error.message;}finally{delete character.imageUrl;render();}})()");
+  if (oddImageLink) throw new Error(`One record with an odd image link broke the gallery (${oddImageLink}).`);
   const nameType = JSON.parse(await evaluate("(()=>{const measure=()=>{const heading=document.querySelector('.quick-sheet .quick-name-heading');const title=document.querySelector('#character-title');return {headingHeight:heading.getBoundingClientRect().height,titleTop:title.getBoundingClientRect().top,fontSize:parseFloat(getComputedStyle(heading).fontSize)}};const before=measure();document.querySelector('[data-action=edit-character-name]').click();const input=document.querySelector('#character-name-input');const style=getComputedStyle(input);const during=measure();const editor=parseFloat(style.fontSize);const box={border:style.borderTopWidth,outline:style.outlineStyle,background:style.backgroundColor,shadow:style.boxShadow};const selection={start:input.selectionStart,end:input.selectionEnd,length:input.value.length};input.dataset.cancelled='true';input.blur();return JSON.stringify({before,during,editor,box,selection})})()"));
   if (nameType.before.fontSize !== nameType.editor) throw new Error(`Quick Look name editor changed the heading size on click (${JSON.stringify(nameType)}).`);
   if (nameType.box.border !== '0px' || nameType.box.outline !== 'none' || nameType.box.shadow !== 'none' || nameType.box.background !== 'rgba(0, 0, 0, 0)') throw new Error(`Quick Look name editor looked like a text box (${JSON.stringify(nameType)}).`);
@@ -404,25 +587,27 @@ async function main() {
   const quickFocusTrap = JSON.parse(await evaluate("(()=>{const sheet=document.querySelector('.quick-sheet');const controls=[...sheet.querySelectorAll('button:not(:disabled),input:not(:disabled)')];const first=controls[0];const last=controls.at(-1);last.focus();last.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',bubbles:true,cancelable:true}));return JSON.stringify({first:document.activeElement===first,inside:sheet.contains(document.activeElement)})})()"));
   if (!quickFocusTrap.first || !quickFocusTrap.inside) throw new Error(`Quick Look did not contain keyboard focus (${JSON.stringify(quickFocusTrap)}).`);
   const quickOrder = JSON.parse(await evaluate("JSON.stringify(visibleCharacters().map(character=>character.id))"));
-  await evaluate("document.querySelector('[data-action=next-character]').click()");
-  if ((await evaluate("state.activeId")) !== quickOrder[1]) throw new Error('Quick Look next navigation did not move to the next visible record.');
-  if ((await evaluate("document.querySelector('.portrait-flight')?.dataset.direction")) !== '1') throw new Error('Quick Look next navigation did not use a directional portrait transition.');
-  await evaluate("document.querySelector('[data-action=previous-character]').click()");
-  if ((await evaluate("state.activeId")) !== quickOrder[0]) throw new Error('Quick Look previous navigation did not restore the previous visible record.');
-  if ((await evaluate("document.querySelector('.portrait-flight')?.dataset.direction")) !== '-1') throw new Error('Quick Look previous navigation did not reverse the portrait transition.');
+  const turnPage = async (action) => JSON.parse(await evaluate(`(()=>{document.querySelector('[data-action=${action}]').click();return JSON.stringify({active:state.activeId,direction:document.querySelector('.portrait-flight')?.dataset.direction})})()`));
+  const nextPage = await turnPage('next-character');
+  if (nextPage.active !== quickOrder[1]) throw new Error('Quick Look next navigation did not move to the next visible record.');
+  if (nextPage.direction !== '1') throw new Error('Quick Look next navigation did not use a directional portrait transition.');
+  const previousPage = await turnPage('previous-character');
+  if (previousPage.active !== quickOrder[0]) throw new Error('Quick Look previous navigation did not restore the previous visible record.');
+  if (previousPage.direction !== '-1') throw new Error('Quick Look previous navigation did not reverse the portrait transition.');
   await evaluate("document.querySelector('[data-action=next-character]').click();document.querySelector('[data-quick-tab=dna]').click()");
   if (!(await evaluate("document.querySelector('.quick-dna')?.textContent.includes('base dna') && Boolean(document.querySelector('.quick-sheet [data-action=copy-dna]')) && document.querySelector('.quick-sheet .portrait-upload-trigger')?.getAttribute('aria-label') === 'Add portrait variant'"))) throw new Error('Quick Look DNA view did not show real record DNA, its copy action, and the portrait upload trigger.');
   await evaluate("document.querySelector('[data-quick-tab=notes]').click()");
   if (!(await evaluate("Boolean(document.querySelector('.quick-sheet .field-note'))"))) throw new Error('Quick Look Notes view did not preserve the notes workflow.');
   await evaluate("document.querySelector('[data-quick-tab=overview]').click();document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))");
-  const closedQuickLook = JSON.parse(await evaluate("JSON.stringify({active:state.activeId,overlay:Boolean(document.querySelector('.quick-overlay')),focus:document.activeElement?.dataset.characterId,returnFlight:Boolean(document.querySelector('.portrait-flight'))})"));
-  if (closedQuickLook.active || closedQuickLook.overlay || closedQuickLook.focus !== quickOrder[0] || !closedQuickLook.returnFlight) throw new Error(`Quick Look Escape did not close, return the portrait, and restore library focus (${JSON.stringify(closedQuickLook)}).`);
-  await delay(460);
+  const closedQuickLook = JSON.parse(await evaluate("JSON.stringify({active:state.activeId,overlay:Boolean(document.querySelector('.quick-overlay')),focus:document.activeElement?.dataset.characterId})"));
+  if (closedQuickLook.active || closedQuickLook.overlay || closedQuickLook.focus !== quickOrder[0]) throw new Error(`Quick Look Escape did not close and restore library focus (${JSON.stringify(closedQuickLook)}).`);
+  const portraitLanded = () => until("!document.querySelector('.portrait-flight')");
+  await portraitLanded();
   if (await evaluate("Boolean(document.querySelector('.portrait-flight'))")) throw new Error('Quick Look portrait flights were not cleaned up after settling.');
   const quickPagination = JSON.parse(await evaluate(`(()=>{const gallery=getGallery();const originals=gallery.characters;const previousSort=state.sort;const previousLimit=state.visibleLimit;gallery.characters=[...originals,...Array.from({length:50},(_,index)=>({id:'quick-page-'+index,name:'Quick page '+index,title:'',images:[],dna:'',tags:[],created:index,modified:index}))];state.sort='custom';state.visibleLimit=2;state.activeId=null;quickLookReturnId=null;render();const second=visibleCharacters()[1].id;const third=visibleCharacters()[2].id;document.querySelector('[data-character-id="'+second+'"]').click();document.querySelector('[data-action=next-character]').click();const during={active:state.activeId,third,limit:state.visibleLimit,cards:document.querySelectorAll('.character-card').length,activeCard:Boolean(document.querySelector('[data-character-id="'+third+'"]')),overlay:Boolean(document.querySelector('.quick-overlay'))};closeQuickLook();const closed={focus:document.activeElement?.dataset.characterId,second,returnFlight:Boolean(document.querySelector('.portrait-flight'))};gallery.characters=originals;state.sort=previousSort;state.visibleLimit=previousLimit;render();return JSON.stringify({during,closed})})()`));
   if (quickPagination.during.active !== quickPagination.during.third || quickPagination.during.limit < 3 || quickPagination.during.cards < 3 || !quickPagination.during.activeCard || !quickPagination.during.overlay) throw new Error(`Quick Look navigation did not grow the rendered record window (${JSON.stringify(quickPagination)}).`);
   if (quickPagination.closed.focus !== quickPagination.closed.second || !quickPagination.closed.returnFlight) throw new Error(`Growing Quick Look navigation lost its return focus or portrait flight (${JSON.stringify(quickPagination)}).`);
-  await delay(460);
+  await portraitLanded();
   await command('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
   await evaluate("document.querySelector('[data-character-id=smoke-base-a]').click()");
   if (await evaluate("Boolean(document.querySelector('.portrait-flight'))")) throw new Error('Reduced motion did not bypass the Quick Look opening flight.');
@@ -437,9 +622,9 @@ async function main() {
   if (!(await evaluate("(async()=>{for(const type of ['image/gif','image/png']){if(!await openClipboardFile({type,name:'too-large.image',size:MAX_ANIMATED_PORTRAIT_BYTES+1}).then(()=>false,error=>/50 MB/.test(error.message)))return false}return true})()"))) throw new Error('Oversized clipboard images were read before their size limit was enforced.');
   const initialDragOrder = JSON.parse(await evaluate("JSON.stringify([...document.querySelectorAll('.character-card')].map(card=>card.dataset.characterId))"));
   if (initialDragOrder.length < 2) throw new Error('Custom ordering requires at least two fixture cards.');
-  await evaluate(`(()=>{const cards=[...document.querySelectorAll('.character-card')];const source=cards[0];const target=cards[1];const rect=target.getBoundingClientRect();const transfer=new DataTransfer();window.__smokeDragTransfer=transfer;window.__smokeDragSource=source;window.__smokeDragTarget=target;source.dispatchEvent(new DragEvent('dragstart',{bubbles:true,cancelable:true,dataTransfer:transfer}));target.dispatchEvent(new DragEvent('dragover',{bubbles:true,cancelable:true,dataTransfer:transfer,clientX:rect.right-2,clientY:rect.top+rect.height/2}));return true;})()`);
-  await delay(30);
-  const physicalDragState = JSON.parse(await evaluate("JSON.stringify({dragging:window.__smokeDragSource.classList.contains('dragging'),reordering:document.querySelector('.card-grid').classList.contains('is-reordering'),siblingAnimations:window.__smokeDragTarget.getAnimations().length,slit:getComputedStyle(window.__smokeDragSource,'::before').content,lift:getComputedStyle(window.__smokeDragSource.querySelector('.card-portrait')).transform})"));
+  /* The page marks the card in the next frame. Without a graphics card that frame can come later
+     than any short wait, so look in the frame itself. */
+  const physicalDragState = JSON.parse(await evaluate(`(()=>{const cards=[...document.querySelectorAll('.character-card')];const source=cards[0];const target=cards[1];const rect=target.getBoundingClientRect();const transfer=new DataTransfer();window.__smokeDragTransfer=transfer;window.__smokeDragSource=source;window.__smokeDragTarget=target;source.dispatchEvent(new DragEvent('dragstart',{bubbles:true,cancelable:true,dataTransfer:transfer}));target.dispatchEvent(new DragEvent('dragover',{bubbles:true,cancelable:true,dataTransfer:transfer,clientX:rect.right-2,clientY:rect.top+rect.height/2}));const siblingAnimations=target.getAnimations().length;return new Promise(resolve=>requestAnimationFrame(()=>resolve(JSON.stringify({dragging:source.classList.contains('dragging'),reordering:document.querySelector('.card-grid').classList.contains('is-reordering'),siblingAnimations,slit:getComputedStyle(source,'::before').content,lift:getComputedStyle(source.querySelector('.card-portrait')).transform}))));})()`));
   if (!physicalDragState.dragging || !physicalDragState.reordering || physicalDragState.siblingAnimations < 1 || physicalDragState.slit === 'none' || physicalDragState.lift === 'none') throw new Error(`Physical reordering did not lift the portrait, show the insertion slit, and FLIP siblings (${JSON.stringify(physicalDragState)}).`);
   const settlingAnimations = await evaluate(`(()=>{const source=window.__smokeDragSource;const target=window.__smokeDragTarget;const rect=target.getBoundingClientRect();const transfer=window.__smokeDragTransfer;target.dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:transfer,clientX:rect.right-2,clientY:rect.top+rect.height/2}));source.dispatchEvent(new DragEvent('dragend',{bubbles:true,dataTransfer:transfer}));return source.getAnimations().length;})()`);
   if (settlingAnimations < 1) throw new Error('A dropped portrait did not animate back to a settled state.');
@@ -711,7 +896,8 @@ async function main() {
   const scrollFixtureIds = Array.from({ length: 12 }, (_, index) => `smoke-scroll-${index}`);
   await evaluate(`getGallery().characters.push(...${JSON.stringify(scrollFixtureIds)}.map((id,index)=>({id,name:'Scroll Fixture '+index,title:'',images:[],dna:'',tags:[],created:index+10,modified:index+10})));state.sort='custom';render()`);
   await delay(50);
-  const scrollLayout = JSON.parse(await evaluate("(async()=>{const main=document.querySelector('.main-content');main.scrollTop=Math.min(260,main.scrollHeight-main.clientHeight);await new Promise(resolve=>setTimeout(resolve,350));return JSON.stringify({scrollTop:main.scrollTop,scrollHeight:main.scrollHeight,clientHeight:main.clientHeight,cards:document.querySelectorAll('.character-card').length,view:state.view,gridHeight:document.querySelector('.card-grid')?.getBoundingClientRect().height});})()"));
+  /* The archive scrolls smoothly, which takes longer on a slow computer. Jump there instead. */
+  const scrollLayout = JSON.parse(await evaluate("(()=>{const main=document.querySelector('.main-content');main.scrollTo({top:Math.min(260,main.scrollHeight-main.clientHeight),behavior:'instant'});return JSON.stringify({scrollTop:main.scrollTop,scrollHeight:main.scrollHeight,clientHeight:main.clientHeight,cards:document.querySelectorAll('.character-card').length,view:state.view,gridHeight:document.querySelector('.card-grid')?.getBoundingClientRect().height});})()"));
   const middleScroll = scrollLayout.scrollTop;
   if (middleScroll < 100) throw new Error(`Scroll regression fixture did not create enough card rows (${JSON.stringify(scrollLayout)}).`);
   await evaluate(`document.querySelector('[data-character-id="${scrollFixtureIds[6]}"]').click()`);
@@ -719,7 +905,7 @@ async function main() {
   await evaluate("document.querySelector('.card-grid').click()");
   if (await evaluate("Boolean(document.querySelector('.inspector-title'))")) throw new Error('Blank archive space did not clear character selection.');
   if (Math.abs((await evaluate("document.querySelector('.main-content').scrollTop")) - middleScroll) > 1) throw new Error('Clearing selection changed the archive scroll position.');
-  const bottomScroll = await evaluate("(()=>{const main=document.querySelector('.main-content');main.scrollTop=main.scrollHeight;return main.scrollTop;})()");
+  const bottomScroll = await evaluate("(()=>{const main=document.querySelector('.main-content');main.scrollTo({top:main.scrollHeight,behavior:'instant'});return main.scrollTop;})()");
   await evaluate(`document.querySelector('[data-character-id="${scrollFixtureIds[11]}"]').click()`);
   if (Math.abs((await evaluate("document.querySelector('.main-content').scrollTop")) - bottomScroll) > 1) throw new Error('Selecting a card at the bottom changed the archive scroll position.');
   await evaluate(`getGallery().characters=getGallery().characters.filter(character=>!${JSON.stringify(scrollFixtureIds)}.includes(character.id));state.activeId=null;render();document.querySelector('.main-content').scrollTop=0`);
@@ -764,6 +950,45 @@ async function main() {
   await evaluate("(()=>{const items=[...document.querySelectorAll('.collection-item')];const source=items.find(item=>item.dataset.gallery==='Smoke Gallery');const target=items.find(item=>item.dataset.gallery===window.__originalGalleryName);const rect=target.getBoundingClientRect();const transfer=new DataTransfer();source.dispatchEvent(new DragEvent('dragstart',{bubbles:true,cancelable:true,dataTransfer:transfer}));target.dispatchEvent(new DragEvent('dragover',{bubbles:true,cancelable:true,dataTransfer:transfer,clientY:rect.top+1}));target.dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:transfer,clientY:rect.top+1}));source.dispatchEvent(new DragEvent('dragend',{bubbles:true,dataTransfer:transfer}));return true;})()");
   await delay(30);
   if ((await evaluate("state.galleries[0].name")) !== 'Smoke Gallery') throw new Error('Collection drag-and-drop did not persist the new order.');
+  const keptEqualNames = await evaluate(`(async()=>{const original=state.galleries;const [first,second,other]=['Same','Same','Other'].map(name=>({name,characters:[]}));state.galleries=[first,second,other];await saveCollectionOrder(['Other','Same','Same']);const [a,b,c]=state.galleries;state.galleries=original;render();return a===other&&b===first&&c===second;})()`);
+  if (!keptEqualNames) throw new Error('Reordering collections lost one of two with the same name.');
+  /* A search shows collections 1 and 10 to 19. The others must keep their places around them. */
+  const filteredReorders = await evaluate(`(async () => {
+    const original = [...state.galleries];
+    const results = [];
+    for (const place of ['top', 'bottom']) {
+      state.galleries = [...original];
+      state.galleryQuery = 'overflow gallery 1';
+      render();
+      const before = state.galleries.map(gallery => gallery.name);
+      const items = [...document.querySelectorAll('.collection-item')];
+      const saves = window.__smokeSaveCount || 0;
+      const source = items.find(item => item.dataset.gallery === (place === 'top' ? 'Overflow Gallery 19' : 'Overflow Gallery 1'));
+      const target = place === 'top' ? items[0] : document.querySelector('.collection-nav');
+      const dataTransfer = new DataTransfer();
+      const at = { bubbles: true, cancelable: true, dataTransfer, clientX: items[0].getBoundingClientRect().left + 5,
+        clientY: place === 'top' ? items[0].getBoundingClientRect().top + 1 : items.at(-1).getBoundingClientRect().bottom + 5 };
+      source.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer }));
+      target.dispatchEvent(new DragEvent('dragover', at));
+      target.dispatchEvent(new DragEvent('drop', at));
+      source.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer }));
+      await new Promise(resolve => setTimeout(resolve, 60));
+      results.push({ place, shownBefore: items.length, before, after: state.galleries.map(gallery => gallery.name),
+        shown: [...document.querySelectorAll('.collection-item')].map(item => item.dataset.gallery), saves: (window.__smokeSaveCount || 0) - saves });
+    }
+    state.galleries = original;
+    state.galleryQuery = '';
+    render();
+    return results;
+  })()`);
+  for (const { place, shownBefore, before, after, shown, saves } of filteredReorders) {
+    const [moved, neighbour, shift] = place === 'top' ? ['Overflow Gallery 19', 'Overflow Gallery 1', 0] : ['Overflow Gallery 1', 'Overflow Gallery 19', 1];
+    const expected = before.filter((name) => name !== moved);
+    expected.splice(expected.indexOf(neighbour) + shift, 0, moved);
+    if (shownBefore !== 11 || shown.at(place === 'top' ? 0 : -1) !== moved || saves !== 1 || JSON.stringify(after) !== JSON.stringify(expected)) {
+      throw new Error(`Reordering collections during a search was not saved within the complete list (${JSON.stringify({ place, shownBefore, saves, after, shown })}).`);
+    }
+  }
   await evaluate("document.querySelector('[data-gallery=\"Smoke Gallery\"]').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:180,clientY:300}))");
   if (!(await evaluate("document.querySelector('.context-menu')?.textContent.includes('Rename') && document.querySelector('.context-menu')?.textContent.includes('Duplicate') && document.querySelector('.context-menu')?.textContent.includes('Batch select') && document.querySelector('.context-menu')?.textContent.includes('Delete')"))) throw new Error('Collection right-click menu did not expose expected actions.');
   await evaluate("document.querySelector('[data-context-action=rename]').click()");
@@ -773,7 +998,7 @@ async function main() {
   if ((await evaluate("state.activeGallery")) !== 'Renamed Smoke Gallery') throw new Error('Collection rename did not update the active collection.');
   if ((await evaluate("document.querySelector('.archive-heading h1')?.textContent")) !== 'Renamed Smoke Gallery') throw new Error('Collection rename did not update the archive heading.');
   await evaluate("document.querySelector('[data-gallery=\"Renamed Smoke Gallery\"]').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:180,clientY:300}));document.querySelector('[data-context-action=duplicate]').click()");
-  await delay(100);
+  await until("state.galleries.some(gallery=>gallery.name==='Renamed Smoke Gallery Copy')");
   if (!(await evaluate("state.galleries.some(gallery=>gallery.name==='Renamed Smoke Gallery Copy')"))) throw new Error('Collection context menu did not duplicate the selected collection.');
   await evaluate("document.querySelector('[data-gallery=\"Renamed Smoke Gallery Copy\"]').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:180,clientY:300}));document.querySelector('[data-context-action=delete]').click();document.querySelector('[data-action=confirm-delete-gallery]').click()");
   await delay(30);
@@ -1098,7 +1323,7 @@ async function main() {
   if (!portraitLoading.deletedDropped) throw new Error('A deleted character’s late portrait URL was inserted after deletion.');
   console.log(`Renderer smoke test passed: archive, combinable filters, animated sorting, Ctrl-click selection, list portrait previews, stable selection scrolling, custom ordering, favorites, variants, character appearance, clipboard DNA and DNA-only creation, DNA undo/redo, static and animated GIF cropping, themed scrollbars, clipboard creation, batch deletion, collection context menus and ordering, focused deletion, inspector, notes, menus, shortcuts, search, resizing, a 750-record render in ${renderBenchmark.duration}ms, a scoped selection update in ${renderBenchmark.selectionDuration}ms, and a scoped modal update in ${renderBenchmark.modalDuration}ms.`);
   socket.close();
-  cleanup();
+  await cleanup();
 }
 
-main().catch((error) => { console.error(error); cleanup(); process.exitCode = 1; });
+main().catch((error) => { console.error(error); process.exitCode = 1; return cleanup(); });

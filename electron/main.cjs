@@ -18,6 +18,12 @@ const { CursorlessCapture, CURSORLESS_FRAME_BYTES } = require('./cursorless-capt
 const { GameDockService } = require('./game-dock-service.cjs');
 const { imageDirectory } = require('./image-directory.cjs');
 
+/* Every open gallery saves the whole archive, so a second one would overwrite what the first one added. */
+if (!app.requestSingleInstanceLock()) {
+  console.log('The gallery is already open. Its window comes to the front instead.');
+  app.exit(0);
+}
+
 const IMAGE_FILE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'bmp', 'gif', 'webp'];
 const IMAGE_FILE_PATTERN = /\.(png|jpe?g|bmp|gif|webp)$/i;
 const isDev = !app.isPackaged;
@@ -43,6 +49,7 @@ let mainWindow = null;
 let mainWindowWebContentsId = null;
 let archiveSaveQueue = Promise.resolve();
 let archiveShuttingDown = false;
+let reopenAfterQuit = false;
 const dataDirectory = () => isDev
   ? path.resolve(testDataDirectory || path.join(projectRoot, 'character_gallery_data'))
   : path.join(app.getPath('userData'), 'character_gallery_data');
@@ -70,6 +77,13 @@ function destroyCaptureHud() {
   }
 }
 
+/* restore() returns a maximized gallery at full size. show() would not. */
+function showGallery() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.focus();
+}
+
 function ensureGameDock() {
   gameDock ||= new GameDockService({
     BrowserWindow,
@@ -77,7 +91,7 @@ function ensureGameDock() {
     clipboard,
     createId: crypto.randomUUID,
     getMainContents: () => mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null,
-    showMainWindow: () => { if (mainWindow && !mainWindow.isDestroyed()) { mainWindow.show(); mainWindow.focus(); } },
+    showMainWindow: showGallery,
     htmlPath: path.join(__dirname, 'game-dock.html'),
     preloadPath: path.join(__dirname, 'game-dock-preload.cjs'),
     preferencesPath: path.join(dataDirectory(), 'ui-settings.json'),
@@ -245,13 +259,18 @@ function presentCaptureStatus(capture, sessionId, status) {
   return ensureCaptureHud().update(sessionId, status);
 }
 
+/* Closing the gallery during a capture releases it from the 'destroyed' event, which
+   arrives before 'closed' clears mainWindow. */
+function restoreGalleryThrottling() {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
+  mainWindow.webContents.setBackgroundThrottling(true);
+}
+
 function releaseCaptureSession(sessionId, terminalStatus = null) {
   const capture = captureSessions.get(sessionId);
   const released = captureSessions.release(sessionId);
   if (released) void cursorlessCapture.stop(sessionId).catch((error) => console.error('Cursor-free capture could not stop:', error));
-  if (released && capture?.ownerWebContentsId === mainWindowWebContentsId) {
-    mainWindow?.webContents.setBackgroundThrottling(true);
-  }
+  if (released && capture?.ownerWebContentsId === mainWindowWebContentsId) restoreGalleryThrottling();
   try {
     if (capture?.dockDraftId) gameDock?.updateCapture(capture, terminalStatus);
     else captureHud?.release(sessionId, terminalStatus);
@@ -265,7 +284,7 @@ function releaseCaptureSessionsByOwner(ownerWebContentsId) {
   captureSessions.releaseByOwner(ownerWebContentsId);
   if (capture?.ownerWebContentsId === ownerWebContentsId) {
     void cursorlessCapture.stop(sessionId).catch((error) => console.error('Cursor-free capture could not stop:', error));
-    if (ownerWebContentsId === mainWindowWebContentsId) mainWindow?.webContents.setBackgroundThrottling(true);
+    if (ownerWebContentsId === mainWindowWebContentsId) restoreGalleryThrottling();
     try { presentCaptureStatus(capture, sessionId, null); }
     catch (error) { console.error('Capture status could not be released:', error); }
   }
@@ -354,7 +373,11 @@ ipcMain.handle('library:load', async () => {
 
 ipcMain.handle('library:save', async (_event, galleries) => {
   if (archiveShuttingDown) throw new Error('The archive is shutting down. No new saves can be queued.');
-  const save = archiveSaveQueue.catch(() => {}).then(() => saveArchive(dataDirectory(), galleries));
+  const save = archiveSaveQueue.catch(() => {}).then(async () => {
+    const result = await saveArchive(dataDirectory(), galleries);
+    if (result.recoveryCopiesRemoved && archiveRecoveryWarning?.recoveryFile) archiveRecoveryWarning = null;
+    return result;
+  });
   archiveSaveQueue = save;
   return save;
 });
@@ -496,7 +519,12 @@ ipcMain.handle('capture:arm', (event, sourceId, shortcut, context) => {
   return { sessionId, shortcut };
 });
 
-ipcMain.handle('capture:start-cursorless', async (event, sessionId, crop) => {
+ipcMain.handle('capture:game-area', (event, sessionId) => {
+  const capture = requireCaptureOwner(event, sessionId);
+  return capture.dockDraftId ? ensureGameDock().captureArea(capture.gameHwnd) : null;
+});
+
+ipcMain.handle('capture:start-cursorless', async (event, sessionId, crop, sourceSize) => {
   const capture = requireCaptureOwner(event, sessionId);
   if (!capture.dockDraftId || !['starting', 'armed'].includes(capture.phase)) throw new Error('Cursor-free capture is only available for an active dock snapshot or recording.');
   if (!capture.sourceId.startsWith(`window:${capture.gameHwnd}:`)) throw new Error('The CK3 capture window no longer matches this session.');
@@ -506,6 +534,7 @@ ipcMain.handle('capture:start-cursorless', async (event, sessionId, crop) => {
       sessionId,
       gameHwnd: capture.gameHwnd,
       crop,
+      sourceSize,
       onFrame: (frame) => {
         if (sender.isDestroyed() || captureSessions.get(sessionId) !== capture) return;
         if (frame.error) sender.send('capture:cursorless-frame', sessionId, { error: String(frame.error).slice(0, 300) });
@@ -665,9 +694,9 @@ app.whenReady().then(async () => {
   }, { useSystemPicker: false });
   session.fromPartition('capture-hud').setDisplayMediaRequestHandler((_request, callback) => callback({}), { useSystemPicker: false });
   session.fromPartition('game-dock').setDisplayMediaRequestHandler((_request, callback) => callback({}), { useSystemPicker: false });
-  await ensureData();
   ensureCaptureHud();
   ensureGameDock();
+  /* The page opens the archive, because only it can show a problem and offer Try again. */
   await createWindow();
   await ensureGameDock().start();
   if (isDev && process.env.CK3_GALLERY_TEST_DOCK_WINDOW === '1') ensureGameDock().dock?.ensureWindow();
@@ -679,6 +708,12 @@ app.whenReady().then(async () => {
 }).catch((error) => {
   console.error('Failed to start the application:', error);
   app.quit();
+});
+
+/* A gallery that is closing may still be writing its last save, so the one asked for meanwhile opens after it. */
+app.on('second-instance', () => {
+  if (archiveShuttingDown) reopenAfterQuit = true;
+  else showGallery();
 });
 
 app.on('window-all-closed', () => {
@@ -715,4 +750,6 @@ app.on('will-quit', () => {
   void portraitWorker.destroy().catch(() => {});
   destroyCaptureHud();
   globalShortcut.unregisterAll();
+  /* The portable app runs from a temporary folder that is deleted when it ends. */
+  if (reopenAfterQuit) app.relaunch({ execPath: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath, args: process.argv.slice(1) });
 });

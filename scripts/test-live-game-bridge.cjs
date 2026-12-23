@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
+const path = require('node:path');
+const { Worker } = require('node:worker_threads');
 const { LiveGameBridge } = require('../electron/live-game-bridge.cjs');
 
 class FakeWorker extends EventEmitter {
@@ -28,9 +30,56 @@ async function runningBridge() {
   const detection = detecting.bridge.detect({ pid: 42, executablePath: 'C:\\fixture\\ck3.exe' });
   const detectRequest = detecting.worker.messages.find((message) => message.action === 'detect');
   assert.ok(detectRequest, 'Detect is sent through the worker bridge.');
+  assert.equal(detectRequest.resumed, false);
   detecting.worker.emit('message', { id: detectRequest.id, ok: true, result: { target: { id: 1, name: 'Aella' }, raw: Buffer.alloc(80) } });
   assert.deepEqual(await detection, { target: { id: 1, name: 'Aella', nameIsKey: true } }, 'Detection returns only the sanitized target.');
+  const resuming = detecting.bridge.detect({ pid: 42, executablePath: 'C:\\fixture\\ck3.exe' }, true);
+  const resumeRequest = detecting.worker.messages.at(-1);
+  assert.deepEqual([resumeRequest.action, resumeRequest.resumed], ['detect', true], 'The worker learns that the user returned to CK3.');
+  detecting.worker.emit('message', { id: resumeRequest.id, ok: true, result: { target: { id: 1, name: 'Aella' } } });
+  await resuming;
   await detecting.bridge.close();
+
+  /* A first search of CK3's memory can take minutes. Choosing another gallery character in
+     that time cancels only a prepared apply. */
+  const searching = await runningBridge();
+  const search = searching.bridge.detect({ pid: 42, executablePath: 'C:\\fixture\\ck3.exe' });
+  let cancelled = null;
+  void searching.bridge.cancel().then((result) => { cancelled = result; }, (error) => { cancelled = error; });
+  await new Promise((resolve) => setImmediate(resolve));
+  /* Checked without awaiting it: a pending cancel would let this process exit successfully. */
+  assert.equal(cancelled, true, 'Cancelling does not wait for a busy worker.');
+  assert.deepEqual(searching.worker.messages.map((message) => message.action), ['set-enabled', 'detect', 'cancel']);
+  assert.deepEqual([...searching.bridge.pending.values()].map((request) => request.action), ['detect'], 'No cancel timeout is left that could stop the running search.');
+  searching.worker.emit('message', { id: undefined, ok: true, result: true });
+  const searchRequest = searching.worker.messages.find((message) => message.action === 'detect');
+  searching.worker.emit('message', { id: searchRequest.id, ok: true, result: { target: { id: 1, name: 'Aella' } } });
+  assert.equal((await search).target.id, 1, 'The search finishes normally.');
+  assert.equal(searching.worker.terminated, false);
+  await searching.bridge.close();
+  assert.equal(await searching.bridge.cancel(), true, 'Without a worker there is nothing to cancel.');
+
+  /* The same with the real worker thread and its queue. Only the game access is replaced. */
+  const enginePath = path.join(__dirname, '..', 'electron', 'live-game-engine.cjs');
+  const threaded = new LiveGameBridge({
+    logger: { error() {} },
+    workerFactory: (filename, settings) => new Worker(`
+      const { LiveGameEngine } = require(${JSON.stringify(enginePath)});
+      LiveGameEngine.prototype.detect = async (_game, resumed) => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return { target: { id: 1, name: resumed ? 'at once' : 'with waits' } };
+      };
+      require(${JSON.stringify(filename)});`, { ...settings, eval: true }),
+  });
+  try {
+    assert.equal(await threaded.setEnabled(true), true);
+    const { worker } = threaded;
+    const resumedSearch = threaded.detect({ pid: 42, executablePath: 'C:\\fixture\\ck3.exe' }, true);
+    assert.equal(await threaded.cancel(), true);
+    assert.equal((await resumedSearch).target.name, 'at once', 'A real worker finishes the search and knows that the user returned to CK3.');
+    assert.equal((await threaded.detect({ pid: 42, executablePath: 'C:\\fixture\\ck3.exe' })).target.name, 'with waits');
+    assert.equal(threaded.worker, worker, 'The worker, and with it any Undo, survives the cancellation.');
+  } finally { await threaded.close(); }
 
   const crashed = await runningBridge();
   const undo = crashed.bridge.undo({ pid: 42, executablePath: 'C:\\fixture\\ck3.exe' });
@@ -95,5 +144,5 @@ async function runningBridge() {
     await Promise.allSettled([firstEnable, secondEnable].filter(Boolean));
     clearInterval(keepAlive);
   }
-  console.log('Live game bridge tests passed: interrupted writes, retryable read failures, bounded timeouts, and stale enable isolation.');
+  console.log('Live game bridge tests passed: interrupted writes, retryable read failures, cancellation during a search, bounded timeouts, and stale enable isolation.');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

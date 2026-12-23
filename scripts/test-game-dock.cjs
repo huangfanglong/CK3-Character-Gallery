@@ -1,13 +1,20 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
-const { GameDock, dockSurfaceBounds, gameDockBounds, gameDockWindowBounds, normalizeDockPreferences, shouldShowDock } = require('../electron/game-dock.cjs');
+const { GameDock, dockSurfaceBounds, gameClientArea, gameDockBounds, gameDockWindowBounds, normalizeDockPreferences, shouldShowDock } = require('../electron/game-dock.cjs');
 const { dockSurfacePlacement } = require('../electron/game-dock-geometry.js');
 
 assert.deepEqual(gameDockBounds({ bounds: { x: -20, y: 10, width: 1936, height: 1096 }, clientBounds: { x: -12, y: 42, width: 1920, height: 1032 } }), { x: -12, y: 42, width: 1920, height: 1032 });
 assert.deepEqual(gameDockBounds({ bounds: { x: 0, y: 0, width: 1280, height: 720 } }), { x: 0, y: 0, width: 1280, height: 720 });
 assert.equal(gameDockBounds({ bounds: null }), null);
+assert.deepEqual(gameClientArea({ bounds: { x: 127, y: 80, width: 1602, height: 932 }, clientBounds: { x: 128, y: 111, width: 1600, height: 900 } }), { x: 1, y: 31, width: 1600, height: 900, frameWidth: 1602, frameHeight: 932 }, 'The title bar and borders are not part of the game picture.');
+assert.deepEqual(gameClientArea({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, clientBounds: { x: 0, y: 0, width: 1920, height: 1080 } }), { x: 0, y: 0, width: 1920, height: 1080, frameWidth: 1920, frameHeight: 1080 });
+assert.deepEqual(gameClientArea({ bounds: { x: 0, y: 0, width: 1000, height: 500 }, clientBounds: { x: -10, y: 100, width: 1100, height: 400 } }), { x: 0, y: 100, width: 1000, height: 400, frameWidth: 1000, frameHeight: 500 }, 'The area never reaches beyond the captured frame.');
+assert.equal(gameClientArea({ bounds: { x: 0, y: 0, width: 1280, height: 720 } }), null);
+assert.equal(gameClientArea(null), null);
 const scaledGame = { clientBounds: { x: 120, y: 60, width: 1920, height: 1080 } };
 assert.deepEqual(gameDockWindowBounds(scaledGame, { screenToDipRect(window, rect) {
   assert.equal(window, null);
@@ -362,12 +369,40 @@ async function main() {
   assert.equal(slowWindow.sent.some((entry) => entry.channel === 'game-dock:result'), false, 'No result is sent through a destroyed window.');
   slowDock.destroy();
 
+  /* The dock must not report a failure while a live action can still finish. */
+  const timers = [];
+  const sentCommands = [];
+  let deliverResult = null;
+  let dockApi = null;
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'electron', 'game-dock-preload.cjs'), 'utf8'), {
+    require: (name) => {
+      assert.equal(name, 'electron', 'A sandboxed preload cannot load local modules.');
+      return {
+        contextBridge: { exposeInMainWorld: (_name, api) => { dockApi = api; } },
+        ipcRenderer: { on: (channel, listener) => { if (channel === 'game-dock:result') deliverResult = listener; }, removeListener() {}, send: (_channel, command) => sentCommands.push(command) },
+      };
+    },
+    setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; },
+    clearTimeout() {}, Date, Math, Map, Set, Promise, Boolean,
+  });
+  const limits = Object.fromEntries(['create-record', 'live-capture', 'live-cancel', 'live-import', 'live-prepare-apply', 'live-undo', 'live-retry'].map((type) => {
+    void dockApi.command(type);
+    return [type, timers.at(-1).delay];
+  }));
+  /* One live action can wait for the worker handshake, the preview, and the write. */
+  const bridgeLimit = 3 * 90_000;
+  for (const type of ['live-import', 'live-prepare-apply', 'live-undo', 'live-retry']) assert.ok(limits[type] > bridgeLimit, `${type} must outlast the live-game bridge.`);
+  for (const type of ['create-record', 'live-capture', 'live-cancel']) assert.equal(limits[type], 25_000, `${type} keeps the normal limit.`);
+  const applying = dockApi.command('live-prepare-apply');
+  deliverResult({}, { operationId: sentCommands.at(-1).operationId, ok: true });
+  assert.equal((await applying).ok, true, 'A slow live action still delivers its own result.');
+
   /* Small game windows: the native surface and the renderer strip share geometry. */
   const narrow = { x: 500, y: 40, width: 260, height: 700 };
   assert.deepEqual(dockSurfacePlacement(260, 'compact', 'center', true), { x: 12, width: 236 });
   assert.deepEqual(dockSurfaceBounds(narrow, 'compact', 'center', true), { x: 512, y: 40, width: 236, height: 48 }, 'The revealed surface never exceeds the game window.');
   assert.deepEqual(dockSurfaceBounds(narrow, 'framing', 'center', false), { x: 512, y: 40, width: 236, height: 310 }, 'The retracted framing strip matches the renderer in narrow windows.');
-  console.log('Game dock controller tests passed: visibility, placement, trusted hover, hit filtering, focus isolation, cursor cleanup, commands, preferences, focus-restore race, destroyed-window commands, and narrow-window geometry.');
+  console.log('Game dock controller tests passed: visibility, placement, trusted hover, hit filtering, focus isolation, cursor cleanup, commands, preferences, focus-restore race, destroyed-window commands, live command limits, and narrow-window geometry.');
   } finally {
     dock.destroy();
   }

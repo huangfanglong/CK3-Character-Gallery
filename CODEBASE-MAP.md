@@ -1,7 +1,7 @@
 # CK3 Character Gallery Codebase Map
 
 Project: Electron desktop archive for CK3 character portraits and DNA  
-Package version: 4.0.0 | Latest changelog release: 4.0.0
+Package version: 4.0.1 | Latest changelog release: 4.0.1
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -30,6 +30,7 @@ Package version: 4.0.0 | Latest changelog release: 4.0.0
 │                                                                              │
 │  main.cjs                                                                    │
 │    - Creates the main BrowserWindow and owns shutdown sequencing.            │
+│    - Runs once per profile. A second launch shows the open gallery instead.  │
 │    - Registers request/response IPC handlers with ipcMain.handle().          │
 │    - Owns CaptureSessionManager, CaptureHud, portrait sources, and previews. │
 │    - Owns GameDockService and routes capture status to dock or HUD.          │
@@ -57,8 +58,11 @@ Package version: 4.0.0 | Latest changelog release: 4.0.0
 │   - Stage previews, retry cleanup, and allow shutdown after a bounded drain. │
 │                                                                              │
 │  archive-store.cjs / gallery-transfer.cjs                                    │
-│    - Recover corrupt archives and atomically replace galleries.json.         │
+│    - Recover corrupt archives and atomically replace galleries.json. Leave   │
+│      out only damaged entries and values, after copying the original file.   │
+│      Give every collection a name and every record an ID of its own.         │
 │    - Import, export, and duplicate galleries and character portrait files.   │
+│      An import leaves out the same damaged values.                           │
 │    - Preserve sortMode, nameColor, titleColor, titleGlowColor; dock settings │
 │      are application preferences and are excluded from collection exports.   │
 │                                                                              │
@@ -92,7 +96,8 @@ Package version: 4.0.0 | Latest changelog release: 4.0.0
 │      exited hovers. Lifecycle exits release it; no game/memory changes.      │
 │  game-dock-preload.cjs                                                       │
 │    - Exposes window.gameDock: ready, command, setInteractive, setHover,      │
-│      setHitRegions, setTextInput, onState; 25 s timeout with operation IDs.  │
+│      setHitRegions, setTextInput, onState; operation IDs with a 25 s         │
+│      timeout, or 5 min for live actions, which the bridge bounds itself.     │
 │  game-dock.js / game-dock.css / game-dock.html                               │
 │    - Sandboxed, context-isolated dock renderer. CSP allows only 'self'       │
 │      scripts/styles; img/media/connect/object/frame-ancestors are 'none'.    │
@@ -118,6 +123,10 @@ Package version: 4.0.0 | Latest changelog release: 4.0.0
 │  live-game-engine.cjs                                                        │
 │    - import, prepare-apply, confirm-apply, undo; fingerprint + current-raw   │
 │      equality + read-back verification + rollback; cached layout (v2).       │
+│    - The one-second poll backs off after a failed setup or static search;    │
+│      the first poll after returning to CK3 tries both again at once.         │
+│    - A build without static pointers needs a search of CK3's whole heap.     │
+│      That can take minutes; the poll always waits 30 seconds between two.    │
 │  live-game-bridge.cjs / live-game-worker.cjs                                 │
 │    - Worker lifecycle with generation + settingRevision isolation, timeouts, │
 │      sanitized results, and stale-operation rejection.                       │
@@ -138,7 +147,9 @@ Package version: 4.0.0 | Latest changelog release: 4.0.0
 │    library:duplicate-character, library:open-folder, library:image-url,      │
 │    clipboard:read-text, window:quit.                                         │
 │    capture:list-sources(gameHwnd), capture:arm(sourceId, shortcut, context), │
-│    capture:status, capture:finish, capture:complete, capture:release.        │
+│    capture:status, capture:finish, capture:complete, capture:release,        │
+│    capture:game-area(sessionId), capture:start-cursorless(sessionId, crop,   │
+│    sourceSize), capture:stop-cursorless.                                     │
 │    game-dock:renderer-state, game-dock:renderer-result,                      │
 │    game-dock:sync-library, game-dock:set-enabled, game-dock:get-preferences, │
 │    game-dock:sync-selection, game-dock:set-live-link-choice,                 │
@@ -310,6 +321,8 @@ Package version: 4.0.0 | Latest changelog release: 4.0.0
 │  View -> CK3 game dock enables a separate dock window; the setting is saved  │
 │  in ui-settings.json. WindowsGameMonitor shows a 6 px strip at the top of    │
 │  the foreground CK3 window; hovering unfolds the controls.                   │
+│  If that file is in use at the start, the dock runs with the defaults and    │
+│  never saves over it. The next request for the settings reads it again.      │
 │                                                                              │
 │  Visible compact dock -> 400 ms clipboard eligibility checks -> Quick add    │
 │    revalidates on click -> editable draft; Cancel saves no archive record.   │
@@ -318,6 +331,10 @@ Package version: 4.0.0 | Latest changelog release: 4.0.0
 │  Framing -> drag/reticle and corner handles (crop math shared with the main  │
 │   app) -> Snapshot (450x450 PNG) or Live portrait (450x450 WebM, Smart Loop) │
 │    -> success state with View in gallery and a 12-second guarded Undo.       │
+│    The dock covers only CK3's client area. The video shows the whole window  │
+│    or only that area; its proportions tell which (captureAreaInVideo, sizes  │
+│    from capture:game-area). The cursor-free worker gets the crop inside the  │
+│    client area and never depends on what the video shows.                    │
 │                                                                              │
 │  Input: native hit regions and interactive/text-input flags keep drag and    │
 │  typing working while CK3 stays focused; focus loss cancels a draft.         │
@@ -331,6 +348,9 @@ Package version: 4.0.0 | Latest changelog release: 4.0.0
 │                                                                              │
 │  Optional. First-run consent (undecided -> enabled/declined) is recorded in  │
 │ ui-settings.json; File -> Live Game Link toggles it later without re-prompt. │
+│                                                                              │
+│  While enabled and CK3 is in front, the compact dock reads the process about │
+│  once a second to find the open character. Only Apply and Undo write to it.  │
 │                                                                              │
 │  Import -> foreground CK3 target from the monitor -> worker resolves PE/RTTI │
 │    layout and the effective gene catalog -> reads the positional gene array  │
@@ -414,23 +434,37 @@ Package version: 4.0.0 | Latest changelog release: 4.0.0
 │    and test-portrait-worker.cjs.                                             │
 │                                                                              │
 │  Electron/runtime coverage:                                                  │
-│    smoke-renderer.cjs, smoke-main-shutdown.cjs,                              │
+│    smoke-renderer.cjs, smoke-main-shutdown.cjs, smoke-second-launch.cjs,     │
 │    smoke-capture-hud-runtime.cjs, smoke-capture-ui-runtime.cjs,              │
 │    smoke-capture-loop-runtime.cjs, smoke-packaged-portrait-worker.cjs,       │
 │    smoke-game-dock-runtime.cjs, smoke-game-dock-native-shape.cjs,            │
 │    smoke-live-game-dock-recovery.cjs, smoke-windows-game-monitor-runtime.cjs, │
-│    and smoke-packaged-game-dock.cjs. The dock/monitor runtime smokes are     │
-│    documented manual checks and are not part of CI.                          │
+│    smoke-dock-framing-runtime.cjs, and smoke-packaged-game-dock.cjs. The     │
+│    dock/monitor runtime smokes are documented manual checks and are not      │
+│    part of CI. With --ck3 the framing check measures the running CK3.        │
 │                                                                              │
 │  Windows CI (.github/workflows/ci.yml):                                      │
-│    npm ci -> license check -> npm test -> three capture runtime smokes ->    │
-│    package:win:dir -> packaged portrait-worker smoke.                        │
+│    npm ci -> license check -> release notes check -> npm test -> three       │
+│    capture runtime smokes -> package:win:dir -> packaged portrait-worker     │
+│    and game-dock smokes. On main, a version without a release is then        │
+│    built from source (package:win), checked with both packaged smokes and    │
+│    published with its changelog section, which scripts/release-notes.cjs     │
+│    prints.                                                                   │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
 
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │                              PRIMARY DATA FLOWS                              │
 ├──────────────────────────────────────────────────────────────────────────────┤
+│                                                                              │
+│  Startup / Try again -> openLibrary() -> library:load -> draw -> ready.      │
+│    Until then the gallery says why and never saves. It would replace an      │
+│    archive it has not shown. Nothing else reads the archive at startup, so   │
+│    one that is in use cannot end the app before its window opens.            │
+│                                                                              │
+│  Second launch -> lock refused -> ends; the open gallery comes forward.      │
+│    While that one is closing, it opens again after its last save. Portable   │
+│    launches unpack to separate folders, because each deletes its own.        │
 │                                                                              │
 │  Library edit -> renderer state -> saveLibrary() -> library:save ->          │
 │    serialized archive-store atomic galleries.json replacement.               │

@@ -9,6 +9,9 @@ const { rawToPersistentDna, dnaToRaw } = require('./live-dna-codec.cjs');
 const { loadEffectiveGeneCatalog } = require('./live-game-catalog.cjs');
 
 const BACKGROUND_HEAP_SCAN_INTERVAL_MS = 30_000;
+const BACKGROUND_STATIC_SCAN_INTERVAL_MS = 5_000;
+const BACKGROUND_SETUP_RETRY_MS = 5_000;
+const BACKGROUND_SETUP_RETRY_MAX_MS = 60_000;
 
 function fingerprintOf(target) { return `${target.pid}:${target.id}:${target.character}:${target.window}:${target.dnaPointer}:${target.geneCount}:${target.catalogHash}:${target.exeHash}`; }
 function validGame(game) {
@@ -34,6 +37,7 @@ class LiveGameEngine {
     this.resolverFactory = options.resolverFactory || ((executable, base, read) => new Ck3LayoutResolver(executable, base, read));
     this.readFile = options.readFile || fs.readFile;
     this.session = null;
+    this.setupFailure = null;
     this.pending = null;
     this.undo = null;
     this.now = options.now || Date.now;
@@ -47,6 +51,7 @@ class LiveGameEngine {
   close() {
     this.process.closeAll();
     this.session = null;
+    this.setupFailure = null;
     this.pending = null;
     this.undo = null;
   }
@@ -54,9 +59,16 @@ class LiveGameEngine {
   async loadCatalog(executablePath) {
     return loadEffectiveGeneCatalog(executablePath, { readFile: this.readFile });
   }
-  async prepareSession(game) {
+  async prepareSession(game, background = false) {
     const identity = validGame(game);
     if (this.session?.identity.executablePath.toLowerCase() === identity.executablePath.toLowerCase() && this.session.identity.pid === identity.pid) return this.session;
+    /* Setup reads, hashes, and analyses all of ck3.exe. After a failure the one-second poll
+       waits longer each time, up to a minute. The dock offers no action before a character is
+       found, so returning to CK3 is what retries at once (see detect), as do a restarted CK3
+       and turning the link off and on. */
+    const failureKey = `${identity.pid}:${identity.executablePath.toLowerCase()}`;
+    const failure = this.setupFailure?.key === failureKey ? this.setupFailure : null;
+    if (background && failure && this.now() < failure.retryAt) throw failure.error;
     this.process.closeAll();
     this.session = null;
     const opened = this.process.open(identity.pid, identity.executablePath, false);
@@ -77,19 +89,24 @@ class LiveGameEngine {
       this.activeHandle = opened.handle;
       const layout = cached ? cached.layout : await resolver.resolve();
       const catalog = await this.loadCatalog(identity.executablePath);
-      this.session = { identity, exeHash, catalog, layout, resolver, base: opened.base, nextHeapScanAt: 0 };
+      this.session = { identity, exeHash, catalog, layout, resolver, base: opened.base, nextHeapScanAt: 0, staticFailures: new Map() };
       if (!cached && this.cachePath) {
         const temporary = `${this.cachePath}.tmp`;
         await fs.mkdir(path.dirname(this.cachePath), { recursive: true });
         await fs.writeFile(temporary, JSON.stringify({ format: 1, exeHash, layout }, null, 2), { flag: 'w' });
         await fs.rename(temporary, this.cachePath).catch(async () => { await fs.rm(temporary, { force: true }); });
       }
+      this.setupFailure = null;
       return this.session;
+    } catch (error) {
+      const delay = failure ? Math.min(failure.delay * 2, BACKGROUND_SETUP_RETRY_MAX_MS) : BACKGROUND_SETUP_RETRY_MS;
+      this.setupFailure = { key: failureKey, error, delay, retryAt: this.now() + delay };
+      throw error;
     } finally { this.activeHandle = null; this.process.close(opened.handle); }
   }
-  async withProcess(write, callback) {
+  async withProcess(write, callback, background = false) {
     this.assertEnabled();
-    const session = await this.prepareSession(validGame(this.game));
+    const session = await this.prepareSession(validGame(this.game), background);
     const opened = this.process.open(this.game.pid, this.game.executablePath, write);
     this.activeHandle = opened.handle;
     try {
@@ -112,10 +129,26 @@ class LiveGameEngine {
     };
     return session.heapObjects;
   }
-  async windowCandidates(handle, session, background) {
+  /* Searching for a static object reads CK3's whole .data section and every page it points
+     to. Builds without these pointers can never answer, so a failed search is remembered:
+     objects already found on the heap are used first, and the one-second poll waits before
+     it searches again. readTarget passes no heap objects once those have led nowhere. */
+  async staticObject(session, className, heapObjects, background) {
+    const failure = session.staticFailures.get(className);
+    if (failure && (heapObjects?.length || (background && this.now() < failure.retryAt))) throw failure.error;
+    try {
+      const object = await session.resolver.staticObject(className);
+      session.staticFailures.delete(className);
+      return object;
+    } catch (error) {
+      session.staticFailures.set(className, { error, retryAt: this.now() + BACKGROUND_STATIC_SCAN_INTERVAL_MS });
+      throw error;
+    }
+  }
+  async windowCandidates(handle, session, background, trustHeap) {
     const { resolver } = session;
     try {
-      const idler = await resolver.staticObject(IDLER_CLASS);
+      const idler = await this.staticObject(session, IDLER_CLASS, trustHeap && session.heapObjects?.window, background);
       const gfx = await resolver.field(idler, '.?AVCIngameInterfaceIdlerGfx@@', 0x100);
       const handler = await resolver.field(gfx, '.?AVCIngameInterfaceHandler@@', 0x200);
       return [await resolver.field(handler, WINDOW_CLASS, 0x1000)];
@@ -127,8 +160,8 @@ class LiveGameEngine {
       return (await this.heapObjects(handle, session, background)).window;
     }
   }
-  async databaseCandidates(handle, session, background) {
-    try { return [await session.resolver.staticObject(CHARACTER_DATABASE)]; }
+  async databaseCandidates(handle, session, background, trustHeap) {
+    try { return [await this.staticObject(session, CHARACTER_DATABASE, trustHeap && session.heapObjects?.database, background)]; }
     catch (error) {
       if (typeof this.process.findVtableInstances !== 'function') throw error;
       return (await this.heapObjects(handle, session, background)).database;
@@ -158,27 +191,31 @@ class LiveGameEngine {
   }
   async readTarget(handle, session, background = false) {
     const cachedHeap = session.heapObjects;
-    try { return await this.readTargetOnce(handle, session, background); }
+    try { return await this.readTargetOnce(handle, session, background, true); }
     catch (error) {
       const staleCandidates = /character database is unavailable|character window is closed|identity can be verified/.test(error.message);
       if (!cachedHeap || !staleCandidates) throw error;
-      // A closed panel is common while polling. Keep checking the cached objects for
-      // a reopen and leave broad rediscovery to the cooldown or a user action.
-      if (background && this.now() < session.nextHeapScanAt) throw error;
       /* CK3 can recreate its UI/database objects while the executable layout stays
-         unchanged. Retry once with fresh heap candidates; never retry ambiguous identity. */
-      session.heapObjects = null;
-      try { return await this.readTargetOnce(handle, session, background); }
+         unchanged, for example for another save. Retry once without trusting the cached
+         ones; never retry ambiguous identity. A closed panel is common while polling, so
+         the poll keeps checking them for a reopen and leaves each search to its cooldown:
+         seconds for the static objects, longer for the whole heap. */
+      const now = this.now();
+      const searchHeap = !background || now >= session.nextHeapScanAt;
+      const searchStatic = [...session.staticFailures.values()].some((failure) => now >= failure.retryAt);
+      if (!searchHeap && !searchStatic) throw error;
+      if (searchHeap) session.heapObjects = null;
+      try { return await this.readTargetOnce(handle, session, background, false); }
       catch (retryError) { if (!background) session.heapObjects = null; throw retryError; }
     }
   }
-  async readTargetOnce(handle, session, background) {
+  async readTargetOnce(handle, session, background, trustHeap) {
     const { layout, catalog, resolver } = session;
     const read = (address, size) => this.process.read(handle, address, size);
     const pointer = async (address) => (await read(address, 8)).readBigUInt64LE(0);
     const expectedWindowVtable = session.base + BigInt(layout.windowVtableRva);
     const databases = [];
-    for (const database of await this.databaseCandidates(handle, session, background)) {
+    for (const database of await this.databaseCandidates(handle, session, background, trustHeap)) {
       try {
         if (!database || await resolver.className(database) !== CHARACTER_DATABASE) continue;
         const view = await read(database + 0x20n, 16);
@@ -191,7 +228,7 @@ class LiveGameEngine {
     if (!databases.length) throw new Error('CK3’s character database is unavailable. Load a save first.');
     const matches = [];
     let closed = false;
-    for (const window of await this.windowCandidates(handle, session, background)) {
+    for (const window of await this.windowCandidates(handle, session, background, trustHeap)) {
       try {
         if (!window || await pointer(window) !== expectedWindowVtable) continue;
         const gui = await this.resolveWindowGui(handle, session, window);
@@ -240,12 +277,19 @@ class LiveGameEngine {
     }
     return { pid: session.identity.pid, id, character, window, dnaPointer, geneCount, catalogHash: catalog.hash, exeHash: session.exeHash, name, raw };
   }
-  async detect(game) {
+  /* `resumed` marks the first poll after CK3 came back to the front. Whatever failed before
+     may work now, so it starts without the waits. The heap keeps its own cooldown: one search
+     of it can take minutes. */
+  async detect(game, resumed = false) {
     this.game = validGame(game);
+    if (resumed) {
+      this.setupFailure = null;
+      this.session?.staticFailures.clear();
+    }
     return this.withProcess(false, async ({ handle }, session) => {
       const target = await this.readTarget(handle, session, true);
       return { target: publicTarget(target) };
-    });
+    }, true);
   }
   async import(game) {
     this.game = validGame(game);

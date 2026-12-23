@@ -15,7 +15,8 @@ contextBridge.exposeInMainWorld('galleryDesktop', {
   finishCapture: (sessionId, characterId, video) => ipcRenderer.invoke('capture:finish', sessionId, characterId, video),
   completeCapture: (sessionId, outcome) => ipcRenderer.invoke('capture:complete', sessionId, outcome),
   releaseCapture: (sessionId, failureMessage = '') => ipcRenderer.invoke('capture:release', sessionId, failureMessage),
-  startCursorlessCapture: (sessionId, crop) => ipcRenderer.invoke('capture:start-cursorless', sessionId, crop),
+  captureGameArea: (sessionId) => ipcRenderer.invoke('capture:game-area', sessionId),
+  startCursorlessCapture: (sessionId, crop, sourceSize) => ipcRenderer.invoke('capture:start-cursorless', sessionId, crop, sourceSize),
   stopCursorlessCapture: (sessionId) => ipcRenderer.invoke('capture:stop-cursorless', sessionId),
   onCursorlessCaptureFrame: (callback) => {
     const listener = (_event, sessionId, frame) => callback(sessionId, frame);

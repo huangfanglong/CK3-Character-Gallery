@@ -129,6 +129,23 @@ async function main() {
     assert.equal(unsafeGallery.characters[0].titleColor, undefined);
     assert.equal(unsafeGallery.characters[0].titleGlowColor, undefined);
 
+    /* Another program may have changed the exported file. */
+    const oddImport = path.join(root, 'odd-import');
+    const noText = { toString: 'no function' };
+    for (const id of ['objects', 'portraits']) {
+      await fs.mkdir(path.join(oddImport, 'images', id), { recursive: true });
+      for (const name of ['a.png', 'b.png']) await fs.writeFile(path.join(oddImport, 'images', id, name), name);
+    }
+    await fs.writeFile(path.join(oddImport, 'characters.json'), JSON.stringify([
+      { id: 'objects', name: 'Objects', dna: 'kept', title: noText, created: noText, modified: noText, images: ['a.png'], coverIndex: noText },
+      { id: 'portraits', name: 'Portraits', tags: ['king', 1066, noText], images: ['', 'a.png', null, 'b.png'], coverIndex: 3 },
+    ]));
+    const [objects, portraits] = (await importGalleryFromFolder(oddImport, 'Odd Court', path.join(root, 'odd-import-data'))).characters;
+    assert.deepEqual([objects.dna, objects.title, objects.images.length, objects.coverIndex], ['kept', undefined, 1, 0], 'One bad value must not stop the import.');
+    assert.ok(Number.isFinite(objects.created) && Number.isFinite(objects.modified));
+    assert.deepEqual(await Promise.all(portraits.images.map((image) => fs.readFile(image, 'utf8'))), ['a.png', 'b.png']);
+    assert.deepEqual([portraits.tags, portraits.coverIndex], [['king', '1066'], 1], 'The cover is still the same portrait.');
+
     const brokenImport = path.join(root, 'broken-import');
     await fs.mkdir(brokenImport, { recursive: true });
     await fs.writeFile(path.join(brokenImport, 'characters.json'), JSON.stringify([{ id: 'missing-character', name: 'Missing Portrait', images: ['0.png'] }]));
@@ -141,7 +158,7 @@ async function main() {
     await fs.writeFile(path.join(traversalImport, 'characters.json'), JSON.stringify([{ id: '..', name: 'Unsafe ID', images: ['outside.png'] }]));
     const safeImport = await importGalleryFromFolder(traversalImport, 'Safe Import', path.join(root, 'traversal-import-data'));
     assert.deepEqual(safeImport.characters[0].images, [], 'A parent-directory portable ID cannot import content from outside the export image directory.');
-    console.log('Gallery transfer test passed: exact export destinations, parent-folder resolution, safe duplication, metadata, portraits, traversal refusal, overwrite protection, and v3 fields round-trip.');
+    console.log('Gallery transfer test passed: exact export destinations, parent-folder resolution, safe duplication, metadata, portraits, traversal refusal, odd values, overwrite protection, and v3 fields round-trip.');
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

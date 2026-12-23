@@ -227,6 +227,50 @@ async function startDockLiveCapture(workflow, gameHwnd, { signal = null, timeout
   if (capture.error) throw new Error(capture.error);
 }
 
+/* Crops are kept in video pixels. The dock overlay covers only CK3's own picture, so a dock
+   portrait is framed inside that part of the video. In windowed mode this leaves out the
+   title bar and borders. The gallery's capture window shows and uses the whole video. */
+function liveCaptureArea(capture, video) {
+  return capture?.cropArea || { x: 0, y: 0, width: video.videoWidth, height: video.videoHeight };
+}
+
+function dockCaptureFraming(capture) {
+  const area = liveCaptureArea(capture, capture.video);
+  return {
+    crop: capture.crop ? normalizedCaptureCrop(captureCropInArea(capture.crop, area), area.width, area.height) : null,
+    sourceSize: { width: area.width, height: area.height },
+  };
+}
+
+/* Keeps the same part of the game framed when the size of its picture changes. */
+function fitDockCaptureCrop(capture) {
+  const { videoWidth, videoHeight } = capture.video;
+  const previous = capture.cropArea;
+  const area = captureAreaInVideo(capture.gameArea, videoWidth, videoHeight);
+  const saved = previous ? null : savedLiveCaptureCrop(videoWidth, videoHeight);
+  const crop = previous && capture.crop
+    ? restoredCaptureCrop(normalizedCaptureCrop(captureCropInArea(capture.crop, previous), previous.width, previous.height), area.width, area.height)
+    : saved && clampCaptureCrop(captureCropInArea(saved, area), area.width, area.height);
+  capture.cropArea = area;
+  capture.crop = captureCropFromArea(crop || defaultCaptureCrop(area.width, area.height), area);
+}
+
+async function dockGameArea(capture) {
+  try { return await desktop.captureGameArea?.(capture.sessionId) || null; }
+  catch { return null; }
+}
+
+/* A title bar keeps its height, so it takes up a different share of a resized window. */
+async function refreshDockGameArea(capture) {
+  const gameArea = await dockGameArea(capture);
+  if (!gameArea || state.captureSession !== capture || !['starting', 'ready'].includes(capture.phase)) return;
+  const previous = capture.cropArea;
+  capture.gameArea = gameArea;
+  fitDockCaptureCrop(capture);
+  const moved = ['x', 'y', 'width', 'height'].some((key) => capture.cropArea[key] !== previous?.[key]);
+  if (moved && capture.phase === 'ready') void publishDockState(dockCaptureFraming(capture));
+}
+
 function initializeDockCaptureWorkspace(capture) {
   const workspace = document.createElement('div');
   workspace.setAttribute('aria-hidden', 'true');
@@ -246,12 +290,7 @@ function initializeDockCaptureWorkspace(capture) {
   capture.canvas = output;
   video.srcObject = capture.stream;
   const loadCrop = () => {
-    if (!video.videoWidth || !video.videoHeight) return;
-    capture.crop = capture.crop
-      ? clampCaptureCrop(capture.crop, video.videoWidth, video.videoHeight)
-      : savedLiveCaptureCrop(video.videoWidth, video.videoHeight) || defaultCaptureCrop(video.videoWidth, video.videoHeight);
-    capture.sourceWidth = video.videoWidth;
-    capture.sourceHeight = video.videoHeight;
+    if (video.videoWidth && video.videoHeight) fitDockCaptureCrop(capture);
   };
   if (video.videoWidth && video.videoHeight) loadCrop();
   else video.addEventListener('loadedmetadata', loadCrop, { once: true });
@@ -261,13 +300,9 @@ function initializeDockCaptureWorkspace(capture) {
       void cancelLiveCapture('CK3 capture resolution changed.');
       return;
     }
-    const normalized = capture.crop && capture.sourceWidth && capture.sourceHeight
-      ? normalizedCaptureCrop(capture.crop, capture.sourceWidth, capture.sourceHeight)
-      : null;
-    capture.crop = (normalized && restoredCaptureCrop(normalized, video.videoWidth, video.videoHeight)) || defaultCaptureCrop(video.videoWidth, video.videoHeight);
-    capture.sourceWidth = video.videoWidth;
-    capture.sourceHeight = video.videoHeight;
-    if (capture.phase === 'ready') void publishDockState({ crop: normalizedCaptureCrop(capture.crop, video.videoWidth, video.videoHeight), sourceSize: { width: video.videoWidth, height: video.videoHeight } });
+    fitDockCaptureCrop(capture);
+    if (capture.phase === 'ready') void publishDockState(dockCaptureFraming(capture));
+    void refreshDockGameArea(capture);
   };
   capture.previewResizeListener = resizeListener;
   video.addEventListener('resize', resizeListener);
@@ -309,8 +344,10 @@ async function selectLiveCaptureSource(sourceId) {
     stream.getVideoTracks()[0].addEventListener('ended', () => {
       if (state.captureSession === capture && ['starting', 'ready', 'starting-recording', 'recording', 'matching'].includes(capture.phase)) void cancelLiveCapture('CK3 window capture ended.');
     }, { once: true });
-    if (capture.dock) initializeDockCaptureWorkspace(capture);
-    else renderLiveCaptureModal();
+    if (capture.dock) {
+      capture.gameArea = await waitForDockCaptureStep(dockGameArea(capture), capture, 'The CK3 capture session did not respond.');
+      initializeDockCaptureWorkspace(capture);
+    } else renderLiveCaptureModal();
     await waitForDockCaptureStep(waitForLiveCapturePreview(capture), capture, 'The CK3 capture preview timed out.');
     if (state.captureSession !== capture || capture.phase !== 'starting') {
       stream.getTracks().forEach((track) => track.stop());
@@ -394,14 +431,18 @@ function commitLiveCaptureCrop(nextCrop) {
   const capture = state.captureSession;
   const video = liveCaptureVideo(capture);
   if (!capture || capture.phase !== 'ready' || !video?.videoWidth || !video.videoHeight) return;
-  capture.crop = clampCaptureCrop(nextCrop, video.videoWidth, video.videoHeight);
+  const area = liveCaptureArea(capture, video);
+  capture.crop = captureCropFromArea(clampCaptureCrop(captureCropInArea(nextCrop, area), area.width, area.height), area);
   capture.applyCrop?.();
   rememberLiveCaptureCrop(capture.crop, video.videoWidth, video.videoHeight);
 }
 
 function resetLiveCaptureCrop() {
-  const video = liveCaptureVideo();
-  if (video?.videoWidth && video.videoHeight) commitLiveCaptureCrop(defaultCaptureCrop(video.videoWidth, video.videoHeight));
+  const capture = state.captureSession;
+  const video = liveCaptureVideo(capture);
+  if (!video?.videoWidth || !video.videoHeight) return;
+  const area = liveCaptureArea(capture, video);
+  commitLiveCaptureCrop(captureCropFromArea(defaultCaptureCrop(area.width, area.height), area));
 }
 
 function centerLiveCaptureCrop() {
@@ -414,18 +455,18 @@ function updateDockCaptureCrop(normalized) {
   const capture = state.captureSession;
   const video = liveCaptureVideo(capture);
   if (!capture?.dock || capture.phase !== 'ready' || !video?.videoWidth || !video.videoHeight) throw new Error('The portrait frame is not ready to move.');
-  const crop = restoredCaptureCrop(normalized, video.videoWidth, video.videoHeight);
+  const area = liveCaptureArea(capture, video);
+  const crop = restoredCaptureCrop(normalized, area.width, area.height);
   if (!crop) throw new Error('The portrait frame is invalid.');
-  commitLiveCaptureCrop(crop);
-  void publishDockState({ crop: normalizedCaptureCrop(capture.crop, video.videoWidth, video.videoHeight), sourceSize: { width: video.videoWidth, height: video.videoHeight } });
+  commitLiveCaptureCrop(captureCropFromArea(crop, area));
+  void publishDockState(dockCaptureFraming(capture));
 }
 
 function resetDockCaptureCrop() {
   const capture = state.captureSession;
   if (!capture?.dock || capture.phase !== 'ready') throw new Error('The portrait frame is not ready to reset.');
   resetLiveCaptureCrop();
-  const video = liveCaptureVideo(capture);
-  void publishDockState({ crop: normalizedCaptureCrop(capture.crop, video.videoWidth, video.videoHeight), sourceSize: { width: video.videoWidth, height: video.videoHeight } });
+  void publishDockState(dockCaptureFraming(capture));
 }
 
 function setLiveCaptureDrawMode(enabled) {
@@ -647,7 +688,10 @@ async function startDockCursorlessCapture(capture) {
   capture.cursorlessCaptureActive = true;
   capture.cursorlessFrameCleanup = desktop.onCursorlessCaptureFrame((sessionId, frame) => handleDockCursorlessFrame(capture, sessionId, frame, generation));
   try {
-    await desktop.startCursorlessCapture(capture.sessionId, { ...capture.recordingCrop });
+    /* The worker draws CK3's window itself and never sees this video. A crop placed in the
+       game's own picture means the same to both. */
+    const area = liveCaptureArea(capture, capture.video);
+    await desktop.startCursorlessCapture(capture.sessionId, captureCropInArea(capture.recordingCrop, area), { width: area.width, height: area.height });
     if (state.captureSession !== capture || capture.cursorlessGeneration !== generation || !capture.cursorlessCaptureActive) {
       const error = new Error('Cursor-free CK3 capture was cancelled.');
       error.name = 'AbortError';

@@ -1,5 +1,8 @@
 const assert = require('node:assert/strict');
 const {
+  captureAreaInVideo,
+  captureCropFromArea,
+  captureCropInArea,
   centeredCaptureCrop,
   defaultCaptureCrop,
   displayRectForVideo,
@@ -58,7 +61,29 @@ function main() {
   assert.deepEqual(restoredCaptureCrop(normalized, 2560, 1440), { x: 1600, y: 360, size: 720 });
   assert.equal(restoredCaptureCrop({ centerX: 'bad', centerY: 0.5, size: 0.5 }, 1920, 1080), null);
 
-  console.log('Capture geometry test passed: letterboxing, drawing, moving, resizing, snapping, persistence, bounds, and selection alignment.');
+  /* A 1600x900 game in a window with a 31 px title bar and 1 px borders. */
+  const windowed = { x: 1, y: 31, width: 1600, height: 900, frameWidth: 1602, frameHeight: 932 };
+  const gameArea = captureAreaInVideo(windowed, 1602, 932);
+  assert.deepEqual(gameArea, { x: 1, y: 31, width: 1600, height: 900 });
+  assert.deepEqual(captureAreaInVideo(windowed, 1068, 620), { x: 1, y: 21, width: 1066, height: 598 }, 'The same window fits a video that was scaled down.');
+  /* The same window can be recorded without its title bar. Cutting one off again would move
+     and shrink the portrait. */
+  assert.deepEqual(captureAreaInVideo(windowed, 1600, 900), { x: 0, y: 0, width: 1600, height: 900 }, 'A video that shows only the game picture is used completely.');
+  assert.deepEqual(captureAreaInVideo(windowed, 1066, 600), { x: 0, y: 0, width: 1066, height: 600 }, 'Scaling does not change which of the two it is.');
+  /* Both sizes were measured for one real 900x660 window. */
+  const measured = { x: 1, y: 31, width: 884, height: 621, frameWidth: 886, frameHeight: 653 };
+  assert.deepEqual(captureAreaInVideo(measured, 886, 652), { x: 1, y: 31, width: 884, height: 620 });
+  assert.deepEqual(captureAreaInVideo(measured, 884, 620), { x: 0, y: 0, width: 884, height: 620 });
+  /* On a 4K display the title bar changes the proportions least. */
+  const maximized = { x: 0, y: 31, width: 3840, height: 2081, frameWidth: 3840, frameHeight: 2112 };
+  assert.deepEqual(captureAreaInVideo(maximized, 3840, 2112), { x: 0, y: 31, width: 3840, height: 2081 });
+  assert.deepEqual(captureAreaInVideo(maximized, 3840, 2080), { x: 0, y: 0, width: 3840, height: 2080 });
+  assert.deepEqual(captureAreaInVideo({ x: 0, y: 0, width: 2560, height: 1440, frameWidth: 2560, frameHeight: 1440 }, 2560, 1440), { x: 0, y: 0, width: 2560, height: 1440 }, 'A borderless game fills its window.');
+  assert.deepEqual(captureAreaInVideo(null, 1600, 900), { x: 0, y: 0, width: 1600, height: 900 }, 'Without a known game area the whole video can be framed.');
+  assert.deepEqual(captureCropFromArea({ x: 400, y: 200, size: 300 }, gameArea), { x: 401, y: 231, size: 300 });
+  assert.deepEqual(captureCropInArea({ x: 401, y: 231, size: 300 }, gameArea), { x: 400, y: 200, size: 300 });
+
+  console.log('Capture geometry test passed: letterboxing, drawing, moving, resizing, snapping, persistence, bounds, game area, and selection alignment.');
 }
 
 main();

@@ -135,12 +135,43 @@
     return clampCaptureCrop({ x: left * scale, y: top * scale, size: size * scale }, videoWidth, videoHeight);
   }
 
+  /* Finds the game's own picture in a captured video. Windows records another program's
+     window with its title bar and borders, but Electron leaves them out for a window of its
+     own. Nothing reports which of the two a video shows, so its proportions decide: they
+     survive any display scale. Without a known game area the whole video is used. */
+  function captureAreaInVideo(gameArea, videoWidth, videoHeight) {
+    const { x, y, width, height, frameWidth, frameHeight } = gameArea || {};
+    const known = [x, y, width, height, frameWidth, frameHeight].every(Number.isFinite);
+    const proportions = videoWidth / videoHeight;
+    if (!known || Math.abs(proportions - width / height) <= Math.abs(proportions - frameWidth / frameHeight)) {
+      return { x: 0, y: 0, width: videoWidth, height: videoHeight };
+    }
+    const scaleX = videoWidth / frameWidth;
+    const scaleY = videoHeight / frameHeight;
+    const left = Math.max(0, Math.min(Math.round(x * scaleX), videoWidth - 1));
+    const top = Math.max(0, Math.min(Math.round(y * scaleY), videoHeight - 1));
+    const right = Math.max(left + 1, Math.min(Math.round((x + width) * scaleX), videoWidth));
+    const bottom = Math.max(top + 1, Math.min(Math.round((y + height) * scaleY), videoHeight));
+    return { x: left, y: top, width: right - left, height: bottom - top };
+  }
+
+  function captureCropInArea(crop, area) {
+    return { x: crop.x - area.x, y: crop.y - area.y, size: crop.size };
+  }
+
+  function captureCropFromArea(crop, area) {
+    return { x: crop.x + area.x, y: crop.y + area.y, size: crop.size };
+  }
+
   function selectionRectForCrop(crop, displayRect, videoWidth, videoHeight) {
     const scale = displayRect.width / videoWidth;
     return { x: displayRect.x + crop.x * scale, y: displayRect.y + crop.y * scale, size: crop.size * scale };
   }
 
   return {
+    captureAreaInVideo,
+    captureCropFromArea,
+    captureCropInArea,
     centeredCaptureCrop,
     clampCaptureCrop,
     defaultCaptureCrop,

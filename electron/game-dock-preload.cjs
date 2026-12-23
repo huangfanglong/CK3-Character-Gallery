@@ -1,5 +1,12 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+const COMMAND_TIMEOUT_MS = 25_000;
+/* These commands may first have to search all of CK3's memory. The service ends them at its
+   own limits. Reporting a failure sooner would offer another attempt while the first one
+   can still write DNA, so this is only a fallback for a service that never answers. */
+const LIVE_COMMAND_TIMEOUT_MS = 300_000;
+const LIVE_COMMANDS = new Set(['live-import', 'live-prepare-apply', 'live-undo', 'live-retry']);
+
 const pending = new Map();
 let operationCounter = 0;
 
@@ -19,7 +26,7 @@ contextBridge.exposeInMainWorld('gameDock', {
       const timeout = setTimeout(() => {
         pending.delete(operationId);
         resolve({ ok: false, error: 'The gallery did not respond. Try again.' });
-      }, 25_000);
+      }, LIVE_COMMANDS.has(type) ? LIVE_COMMAND_TIMEOUT_MS : COMMAND_TIMEOUT_MS);
       pending.set(operationId, { resolve, timeout });
       ipcRenderer.send('game-dock:command', { operationId, type, payload });
     });
