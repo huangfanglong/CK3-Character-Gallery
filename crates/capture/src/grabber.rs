@@ -1,0 +1,435 @@
+use std::ffi::c_void;
+use std::ptr::null_mut;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows_sys::Win32::Graphics::Gdi::{
+    BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GdiFlush, HALFTONE, HBITMAP, HDC, HGDIOBJ, SRCCOPY, SelectObject,
+    SetStretchBltMode, StretchBlt,
+};
+use windows_sys::Win32::Storage::Xps::PrintWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowTextW, IsIconic, IsWindowVisible, PW_RENDERFULLCONTENT,
+};
+use windows_sys::core::BOOL;
+
+use crate::frame::Frame;
+use crate::geometry::{Crop, Rect, Size};
+use crate::win::{PhysicalPixels, Placement};
+
+const GAME_TITLE: &str = "crusader kings iii";
+
+const GONE: &str = "The CK3 capture window is no longer available.";
+
+/// An open window that may be the game.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameWindow {
+    pub hwnd: isize,
+    pub title: String,
+}
+
+/// All windows whose title names the game and which are neither hidden nor minimized, starting
+/// with the one in front.
+pub fn game_windows() -> Vec<GameWindow> {
+    unsafe extern "system" fn add(hwnd: HWND, windows: LPARAM) -> BOOL {
+        let mut title = [0; 512];
+        let mut cloaked = 0u32;
+        // SAFETY: `EnumWindows` passes on the pointer from below, which nothing else uses
+        // meanwhile. The other pointers belong to local values of the given sizes.
+        unsafe {
+            let cloaked_ptr = (&raw mut cloaked).cast::<c_void>();
+            let size = size_of_val(&cloaked) as u32;
+            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, cloaked_ptr, size);
+            if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && cloaked == 0 {
+                let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+                let title = String::from_utf16_lossy(&title[..length as usize]);
+                if title.to_lowercase().contains(GAME_TITLE) {
+                    let windows = &mut *(windows as *mut Vec<GameWindow>);
+                    windows.push(GameWindow {
+                        hwnd: hwnd as isize,
+                        title,
+                    });
+                }
+            }
+        }
+        1
+    }
+    let mut windows = Vec::<GameWindow>::new();
+    // SAFETY: the function above gets its pointer back only during this call.
+    unsafe { EnumWindows(Some(add), &raw mut windows as LPARAM) };
+    windows
+}
+
+/// Whether the window is minimized and therefore has no picture.
+pub(crate) fn is_minimized(hwnd: isize) -> bool {
+    // SAFETY: Windows accepts any value here.
+    unsafe { IsIconic(hwnd as HWND) != 0 }
+}
+
+/// Takes pictures of a window. It may be covered by others, and the mouse pointer never shows,
+/// because the window is drawn again instead of copied from the screen.
+///
+/// Stays on the thread that opened it.
+pub struct Grabber {
+    hwnd: HWND,
+    window: Size,
+    client: Size,
+    drawn: Option<Canvas>,
+    scaled: Option<Canvas>,
+}
+
+impl Grabber {
+    pub fn open(hwnd: isize) -> Result<Grabber, String> {
+        let hwnd = hwnd as HWND;
+        let place = Placement::of(hwnd).ok_or(GONE)?;
+        let (window, client) = sizes(&place);
+        if client.width == 0 || client.height == 0 {
+            return Err("The detected CK3 window cannot be captured. Use windowed or borderless mode and keep it visible.".into());
+        }
+        Ok(Grabber {
+            hwnd,
+            window,
+            client,
+            drawn: None,
+            scaled: None,
+        })
+    }
+
+    /// The size of the game's own picture, without title bar and borders, in physical pixels.
+    pub fn size(&self) -> Size {
+        self.client
+    }
+
+    /// Whether the window has another size than when it was opened, so that it can only be used
+    /// again with a new grabber.
+    pub(crate) fn is_outdated(&self) -> bool {
+        Placement::of(self.hwnd).is_some_and(|place| sizes(&place) != (self.window, self.client))
+    }
+
+    /// Where the window is now, if it still has the size it had at the start.
+    fn place(&self) -> Result<Placement, String> {
+        let place = Placement::of(self.hwnd).ok_or(GONE)?;
+        if sizes(&place) == (self.window, self.client) {
+            Ok(place)
+        } else {
+            Err("CK3 capture resolution changed.".into())
+        }
+    }
+
+    /// Takes a picture of the frame, or of everything, and scales it to the given size.
+    pub fn grab(&mut self, crop: Option<Crop>, width: u32, height: u32) -> Result<Frame, String> {
+        let _pixels = PhysicalPixels::enter();
+        let Placement { window, client } = self.place()?;
+        let part = match crop {
+            Some(Crop { x, y, size }) => Rect {
+                x,
+                y,
+                width: size,
+                height: size,
+            },
+            None => Rect {
+                x: 0,
+                y: 0,
+                ..client
+            },
+        };
+        let fits = |start: i32, length: i32, room: i32| {
+            start >= 0 && length > 0 && start.checked_add(length).is_some_and(|end| end <= room)
+        };
+        if !fits(part.x, part.width, client.width) || !fits(part.y, part.height, client.height) {
+            return Err("The portrait frame no longer fits the CK3 window.".into());
+        }
+        // Windows draws the title bar and the borders as well, so the game starts further in.
+        let left = client.x - window.x + part.x;
+        let top = client.y - window.y + part.y;
+        // The canvas ends with the frame. What lies to the right of it and below is not drawn,
+        // which saves much time on large displays.
+        let drawn = Canvas::reuse(&mut self.drawn, left + part.width, top + part.height)?;
+        // SAFETY: the canvas is valid. Without this flag, the picture lacks everything that the
+        // game draws with DirectX.
+        let is_drawn = unsafe { PrintWindow(self.hwnd, drawn.dc, PW_RENDERFULLCONTENT) } != 0;
+        let source = drawn.dc;
+        if !is_drawn {
+            // It may have been closed or resized at this very moment.
+            self.place()?;
+            return Err("Windows could not render the CK3 window without the cursor.".into());
+        }
+        let scaled = Canvas::reuse(&mut self.scaled, width as i32, height as i32)?;
+        if !scaled.copy(
+            source,
+            Rect {
+                x: left,
+                y: top,
+                ..part
+            },
+        ) {
+            return Err("Windows could not scale the cursor-free portrait.".into());
+        }
+        Ok(Frame {
+            width,
+            height,
+            pixels: scaled.pixels(),
+        })
+    }
+}
+
+fn sizes(place: &Placement) -> (Size, Size) {
+    let size = |rect: Rect| Size {
+        width: rect.width as u32,
+        height: rect.height as u32,
+    };
+    (size(place.window), size(place.client))
+}
+
+/// A picture in memory that Windows draws into.
+struct Canvas {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    /// Belongs to `bitmap`: blue, green, red and an unused byte, row by row from the top.
+    data: *const u8,
+    width: i32,
+    height: i32,
+}
+
+impl Canvas {
+    /// Returns the canvas in `slot`, which is replaced only if it has another size.
+    fn reuse(slot: &mut Option<Canvas>, width: i32, height: i32) -> Result<&mut Canvas, String> {
+        let canvas = match slot.take() {
+            Some(canvas) if (canvas.width, canvas.height) == (width, height) => canvas,
+            _ => Canvas::new(width, height)
+                .ok_or("Windows could not allocate the cursor-free capture surfaces.")?,
+        };
+        Ok(slot.insert(canvas))
+    }
+
+    fn new(width: i32, height: i32) -> Option<Canvas> {
+        let header = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height, // from the top
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        };
+        let info = BITMAPINFO {
+            bmiHeader: header,
+            ..Default::default()
+        };
+        // SAFETY: every object is checked before it is used, and freed if a later one is missing.
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let mut data = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut data, null_mut(), 0);
+            if bitmap.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let previous = SelectObject(dc, bitmap);
+            Some(Canvas {
+                dc,
+                bitmap,
+                previous,
+                data: data.cast(),
+                width,
+                height,
+            })
+        }
+    }
+
+    /// Fills the canvas with a part of another one. Returns whether that worked.
+    fn copy(&self, source: HDC, part: Rect) -> bool {
+        // SAFETY: both canvases are valid and belong to this thread.
+        unsafe {
+            SetStretchBltMode(self.dc, HALFTONE);
+            StretchBlt(
+                self.dc,
+                0,
+                0,
+                self.width,
+                self.height,
+                source,
+                part.x,
+                part.y,
+                part.width,
+                part.height,
+                SRCCOPY,
+            ) != 0
+        }
+    }
+
+    /// The opaque pixels with red first.
+    fn pixels(&self) -> Vec<u8> {
+        let bytes = self.width as usize * self.height as usize * 4;
+        // SAFETY: the bitmap has four bytes for every pixel, and all drawing has ended.
+        let data = unsafe {
+            GdiFlush();
+            std::slice::from_raw_parts(self.data, bytes)
+        };
+        let mut pixels = data.to_vec();
+        for [blue, _, red, alpha] in pixels.as_chunks_mut().0 {
+            std::mem::swap(blue, red);
+            *alpha = 255;
+        }
+        pixels
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        // SAFETY: a bitmap can only be deleted while it is not selected.
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::window::{CORNERS, TestWindow, corners, create, wide};
+    use windows_sys::Win32::System::Threading::{
+        GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, SW_MINIMIZE, ShowWindow, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+
+    fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
+        let at = ((y * frame.width + x) * 4) as usize;
+        frame.pixels[at..at + 4].try_into().unwrap()
+    }
+
+    /// The outermost pixels of a picture.
+    fn corners_of(frame: &Frame) -> [[u8; 4]; 4] {
+        let (right, bottom) = (frame.width - 1, frame.height - 1);
+        [(0, 0), (right, 0), (0, bottom), (right, bottom)].map(|(x, y)| pixel(frame, x, y))
+    }
+
+    fn portrait(grabber: &mut Grabber, x: i32, y: i32, size: i32) -> Result<Frame, String> {
+        grabber.grab(Some(Crop { x, y, size }), 450, 450)
+    }
+
+    #[test]
+    fn a_picture_shows_the_game_without_title_bar_and_borders() {
+        let window = TestWindow::open("Test", 800, 600, corners);
+        let mut grabber = Grabber::open(window.hwnd).unwrap();
+        let Size { width, height } = grabber.size();
+        assert_eq!((width, height), (800, 600));
+        let picture = grabber.grab(None, width, height).unwrap();
+        assert_eq!((picture.width, picture.height), (800, 600));
+        assert_eq!(picture.pixels.len(), 800 * 600 * 4);
+        assert_eq!(corners_of(&picture), CORNERS);
+        let small = grabber.grab(None, 80, 60).unwrap();
+        assert_eq!(corners_of(&small), CORNERS);
+    }
+
+    #[test]
+    fn a_frame_is_cut_out_and_scaled() {
+        let window = TestWindow::open("Test", 800, 600, corners);
+        let mut grabber = Grabber::open(window.hwnd).unwrap();
+        // The middle of the window is in the middle of the frame, or at its left edge.
+        let middle = portrait(&mut grabber, 300, 200, 200).unwrap();
+        assert_eq!(corners_of(&middle), CORNERS);
+        assert_eq!(pixel(&middle, 220, 220), CORNERS[0]);
+        assert_eq!(pixel(&middle, 229, 229), CORNERS[3]);
+        let right = portrait(&mut grabber, 400, 200, 200).unwrap();
+        let [_, upper, _, lower] = CORNERS;
+        assert_eq!(corners_of(&right), [upper, upper, lower, lower]);
+        let up_to_the_last_pixel = portrait(&mut grabber, 200, 0, 600).unwrap();
+        assert_eq!(corners_of(&up_to_the_last_pixel), CORNERS);
+    }
+
+    #[test]
+    fn a_frame_must_lie_in_the_picture() {
+        let window = TestWindow::open("Test", 800, 600, corners);
+        let mut grabber = Grabber::open(window.hwnd).unwrap();
+        for (x, y, size) in [
+            (201, 0, 600),
+            (0, 401, 200),
+            (-1, 0, 100),
+            (0, -1, 100),
+            (0, 0, 0),
+            (0, 0, i32::MAX),
+            (i32::MAX, 0, 1),
+        ] {
+            let error = portrait(&mut grabber, x, y, size).unwrap_err();
+            let expected = "The portrait frame no longer fits the CK3 window.";
+            assert_eq!(error, expected, "{x} {y} {size}");
+        }
+    }
+
+    #[test]
+    fn a_changed_or_closed_window_is_reported() {
+        let mut window = TestWindow::open("Test", 800, 600, corners);
+        let hwnd = window.hwnd;
+        let error = |grabber: &mut Grabber| portrait(grabber, 0, 0, 100).unwrap_err();
+        let mut grabber = Grabber::open(hwnd).unwrap();
+        portrait(&mut grabber, 0, 0, 100).unwrap();
+        window.resize(640, 480);
+        assert_eq!(error(&mut grabber), "CK3 capture resolution changed.");
+        let mut grabber = Grabber::open(hwnd).unwrap();
+        portrait(&mut grabber, 0, 0, 100).unwrap();
+
+        window.run(|hwnd| unsafe { ShowWindow(hwnd, SW_MINIMIZE) });
+        assert_eq!(error(&mut grabber), "CK3 capture resolution changed.");
+        let no_picture = Grabber::open(hwnd).err().unwrap();
+        assert!(no_picture.starts_with("The detected CK3 window cannot be captured."));
+
+        window.close();
+        let gone = "The CK3 capture window is no longer available.";
+        assert_eq!(error(&mut grabber), gone);
+        assert_eq!(Grabber::open(hwnd).err().unwrap(), gone);
+    }
+
+    #[test]
+    fn all_memory_of_windows_is_freed() {
+        let window = TestWindow::open("Test", 400, 300, corners);
+        let count = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        let before = count();
+        for _ in 0..100 {
+            let mut grabber = Grabber::open(window.hwnd).unwrap();
+            grabber.grab(None, 100, 75).unwrap();
+            grabber.grab(None, 200, 150).unwrap();
+        }
+        // Tests that run at the same time have some objects of their own.
+        let after = count();
+        assert!(after < before + 100, "{before} objects became {after}");
+    }
+
+    #[test]
+    fn only_visible_windows_of_the_game_are_listed() {
+        let window = TestWindow::open("Crusader Kings III", 400, 300, corners);
+        let game = window.hwnd;
+        let (found, borderless) = window.run(|_| {
+            let open = |title: &str, style| create(&wide(title), style, 300, 200);
+            let borderless = open("CRUSADER KINGS III (debug)", WS_VISIBLE);
+            let others = [
+                open("crusader kings iii", WS_OVERLAPPEDWINDOW),
+                open(
+                    "Crusader Kings III",
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MINIMIZE,
+                ),
+                open("Crusader Kings II", WS_OVERLAPPEDWINDOW | WS_VISIBLE),
+            ];
+            let found = game_windows();
+            for hwnd in others.into_iter().chain([borderless]) {
+                unsafe { DestroyWindow(hwnd) };
+            }
+            (found, borderless as isize)
+        });
+        let expected = |hwnd, title: &str| GameWindow {
+            hwnd,
+            title: title.into(),
+        };
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.contains(&expected(game, "Crusader Kings III")));
+        assert!(found.contains(&expected(borderless, "CRUSADER KINGS III (debug)")));
+    }
+}

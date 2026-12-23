@@ -1,6 +1,6 @@
 # CK3 Character Gallery
 
-[![Electron CI](https://github.com/huangfanglong/CK3-Character-Gallery/actions/workflows/ci.yml/badge.svg)](https://github.com/huangfanglong/CK3-Character-Gallery/actions/workflows/ci.yml)
+[![CI](https://github.com/huangfanglong/CK3-Character-Gallery/actions/workflows/ci.yml/badge.svg)](https://github.com/huangfanglong/CK3-Character-Gallery/actions/workflows/ci.yml)
 
 ![The redesigned Bloodline archive, Quick Look, and portrait comparison](docs/media/live-portraits-demo.gif)
 
@@ -10,7 +10,7 @@ A local character archive for Crusader Kings III.
 
 Each character can hold:
 
-- Up to five portrait variants, including still images, animated GIFs, and WebM portraits
+- Up to five portrait variants, including still images, animated GIFs, and live portraits recorded in CK3
 - Persistent DNA or a Base64 DNA string
 - A title, tags, and reference notes
 - Custom name, title, and glow colors
@@ -33,7 +33,7 @@ On Windows, Bloodline can place a thin strip at the top of a visible CK3 window,
 3. Copy persistent or Base64 DNA in CK3, then choose **Quick add** (always recommend using Persistent DNA instead as it can survive major game version changes, even if imperfectly).
 4. Give the character a name and choose **Save DNA only** or **Create & frame** to also take photos/record for live portrait (recommend doing this in Barbershop).
 
-**Snapshot** saves a 450 × 450 PNG. **Live portrait** records a 450 × 450 WebM at 30 FPS for up to 25 seconds. Don't worry about the mouse cursor as it won't be captured in the photos or the live record.
+**Snapshot** saves a 450 × 450 PNG. **Live portrait** records a 450 × 450 MP4 at 30 FPS for up to 25 seconds. Don't worry about the mouse cursor as it won't be captured in the photos or the live record.
 
 Press `Ctrl+Alt+G` in CK3 to start or stop a live recording. Smooth Loop Search can spend an extra 1 to 25 seconds looking for a clean return to the first frame. Press the shortcut again during the search to finish right away. For best Smooth Loop result, use 10 seconds.
 
@@ -66,28 +66,21 @@ Favorites stay on the current computer. Collection exports include the records a
 
 ## Run
 
-You need Node.js 22.12 or newer.
+Download the newest version from the [Releases page](https://github.com/huangfanglong/CK3-Character-Gallery/releases). It is a single file for Windows and needs no installation.
+
+To build it yourself, you need [Rust](https://rustup.rs) and the C++ tools of [Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/). Rust picks the right version by itself.
 
 ```bash
-npm install
-npm run dev
+cargo run
 ```
 
-Build an unpacked Windows app:
+This development version keeps an archive of its own in the project folder. Build the version for everyday use with:
 
 ```bash
-npm run package:win:dir
+cargo build --release
 ```
 
-Build the portable Windows executable:
-
-```bash
-npm ci --include=dev
-npm test
-npm run package:win
-```
-
-Build output goes to `release/`.
+The program is `target/release/ck3-character-gallery.exe`.
 
 ## Shortcuts
 
@@ -108,8 +101,6 @@ Build output goes to `release/`.
 | `Escape` | Close the active panel or leave selection mode |
 | `Ctrl+Alt+G` | Start, stop, or finish a live portrait capture |
 
-Command shortcuts also accept Command on macOS, though the app has not been tested there.
-
 ## Local data
 
 The Windows archive lives at:
@@ -122,18 +113,22 @@ The Windows archive lives at:
       <portrait files>
 ```
 
-The app runs only once at a time. Starting it again shows the window that is already open.
+The app runs only once at a time. Starting it again shows the window that is already open. Close version 3 or 4 before you use it: both work on the same archive and do not know about each other.
 
 Writes to `galleries.json` use a temporary file followed by a rename. Older v2 collection exports can still be imported.
+
+Live portraits from version 3 and 4 are WebM files and still play. Those versions cannot show the MP4 files that are recorded now. Windows N editions need Microsoft's Media Feature Pack to record and play live portraits.
 
 ## Development checks
 
 ```bash
-npm run lint
-npm test
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run -p licenses -- --check
 ```
 
-The renderer test uses an isolated temporary archive. Optional Windows runtime checks are listed in `package.json`. Some move the mouse inside test windows, so avoid using the pointer while they run.
+The tests use temporary archives and windows that never appear on your screen. The last command checks the licenses of all libraries. Run it without `-- --check` after you add one.
 
 See [CHANGELOG.md](CHANGELOG.md) for release history and [CODEBASE-MAP.md](CODEBASE-MAP.md) for a tour of the source.
 

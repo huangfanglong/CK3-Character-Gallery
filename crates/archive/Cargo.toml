@@ -1,0 +1,12 @@
+[package]
+name = "archive"
+description = "The archive on disk: collections, characters and portraits, import and export."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gif = "0.14"
+serde_json.workspace = true
+uuid = { version = "1", features = ["v4"] }

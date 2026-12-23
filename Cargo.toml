@@ -1,0 +1,51 @@
+[workspace]
+members = ["crates/*"]
+
+[workspace.package]
+version = "5.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+windows-sys = "0.61"
+
+[package]
+name = "ck3-character-gallery"
+description = "A local archive for Crusader Kings III character portraits and DNA."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+archive = { path = "crates/archive" }
+capture = { path = "crates/capture" }
+live-link = { path = "crates/live-link" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", features = ["native-file-dialog", "woff2"] }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+# Rune draws the whole window, so its crates and the video code are too slow without optimization.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Pictures, recordings and the search in the game's memory take too long without it as well.
+[profile.dev.package.archive]
+opt-level = 2
+[profile.dev.package.capture]
+opt-level = 2
+[profile.dev.package.live-link]
+opt-level = 2
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true

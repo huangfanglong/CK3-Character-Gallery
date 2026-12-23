@@ -1,0 +1,3 @@
+# Builds Microsoft's C++ runtime into the program. It is missing on some computers.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

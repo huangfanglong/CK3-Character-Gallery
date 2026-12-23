@@ -1,13 +1,16 @@
-# Dependencies
-node_modules/
+# Build output
+/target/
 
-# Electron build output
+# Left over from the versions up to 4, which were built with Electron
+node_modules/
 dist/
 release/
 out/
+*.asar
+
+# Local notes and references
 tasks/
 reference/
-*.asar
 
 # Local tooling and operating system files
 .cache/

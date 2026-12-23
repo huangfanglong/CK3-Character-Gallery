@@ -5,6 +5,27 @@ All notable changes to CK3 Character Gallery will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [5.0.0] - 2026-12-23
+
+### Changed
+- The app is now a native Windows program, written in Rust with [Rune](https://github.com/anomalyco/rune) instead of Electron. It looks and works as before and uses the same archive and settings.
+- The app no longer unpacks itself every time it starts.
+- New live portraits are saved as MP4 instead of WebM. Your existing ones still play. Version 4 and older cannot show the new ones, also not in an exported collection.
+- Large collections show all of their characters right away instead of 48 at a time.
+- When a recording reaches the 25-second limit, the best match found so far is used for a smooth loop.
+
+### Added
+- The licenses of the libraries and fonts in the app, under **Help -> Licenses**.
+
+### Fixed
+- Live Game Link now finds mods whose folder is given relative to CK3's folder in Documents.
+- The capture window no longer closes when CK3 changes its size while you frame a portrait.
+- A change that could not be saved no longer takes later changes or portraits with it.
+- An editor you are typing in no longer closes when an import or a duplicate is finished.
+
+### Removed
+- Removed running the source code on macOS and Linux for now.
+
 ## [4.0.1] - 2026-12-22
 
 ### Added

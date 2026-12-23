@@ -1,4 +1,4 @@
-name: Electron CI
+name: CI
 
 on:
   push:
@@ -8,30 +8,42 @@ on:
 jobs:
   verify:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # What the program is made of only changes with these two files.
+      - uses: actions/cache@v4
         with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run licenses:check
-      - run: npm run release:notes
-      - run: npm test
-      - run: npm run test:capture-hud-runtime
-      - run: npm run test:capture-ui-runtime
-      - run: npm run test:capture-loop-runtime
-      - run: npm run package:win:dir
-      - run: npm run test:package-portrait-worker
-      - run: npm run test:package-game-dock
+          path: |
+            ~/.cargo/git
+            ~/.cargo/registry
+          key: cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # With the settings of the release, so that everything is compiled only once.
+      - run: cargo test --workspace --release --locked
+      - run: cargo run -p licenses --release --locked -- --check
+      - run: cargo build --release --locked
+      # The file that was checked here is also the one that a release publishes.
+      - name: Name the program after its version
+        shell: bash
+        run: |
+          version=$(grep -m 1 '^version = ' Cargo.toml | cut -d '"' -f 2)
+          mkdir release
+          cp target/release/ck3-character-gallery.exe "release/CK3 Character Gallery-$version-x64.exe"
+          sha256sum release/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: program
+          path: release/
+          if-no-files-found: error
 
-  # Once a new version is on main, build it from source and publish it with its changelog.
+  # Once a new version is on main, publish it with its changelog.
   release:
     needs: verify
     if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     concurrency: release
     permissions:
       contents: write
@@ -47,7 +59,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="v.$(node -p "require('./package.json').version")"
+          tag="v.$(grep -m 1 '^version = ' Cargo.toml | cut -d '"' -f 2)"
           released=$(gh release list --limit 1000 --json tagName)
           if [[ $released == *"\"$tag\""* ]]; then
             echo "$tag is already released."
@@ -55,20 +67,11 @@ jobs:
             echo "$tag will be released."
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/setup-node@v4
+      - uses: actions/download-artifact@v4
         if: steps.version.outputs.tag
         with:
-          node-version: 22
-          cache: npm
-      - run: npm ci --include=dev
-        if: steps.version.outputs.tag
-      - run: npm run package:win
-        if: steps.version.outputs.tag
-      # The build can leave out a module and still succeed. Try the app before it is published.
-      - run: npm run test:package-portrait-worker
-        if: steps.version.outputs.tag
-      - run: npm run test:package-game-dock
-        if: steps.version.outputs.tag
+          name: program
+          path: release/
       - name: Publish the release
         if: steps.version.outputs.tag
         shell: bash
@@ -76,13 +79,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
         run: |
-          file="release/CK3 Character Gallery-${TAG#v.}-x64.exe"
+          version="${TAG#v.}"
+          file="release/CK3 Character Gallery-$version-x64.exe"
           built="sha256:$(sha256sum < "$file" | cut -d ' ' -f 1)"
-          node scripts/release-notes.cjs > "$RUNNER_TEMP/notes.md"
+          # The section of the changelog about this version. A test makes sure that there is one.
+          awk -v title="## [$version]" '/^## /{ on = index($0, title) == 1; next } on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
           previous=$(gh release view --json tagName --jq .tagName)
           gh release create "$TAG" "$file" --title "$TAG" --target "$GITHUB_SHA" \
             --notes-file "$RUNNER_TEMP/notes.md" --generate-notes --notes-start-tag "$previous"
-          # The release page shows a SHA-256 next to the file. It must be the one built here.
+          # The release page shows a SHA-256 next to the file. It must be the one built above.
           published=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[0].digest')
           echo "Built:     $built"
           echo "Published: $published"

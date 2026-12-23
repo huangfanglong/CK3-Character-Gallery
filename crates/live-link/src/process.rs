@@ -1,0 +1,249 @@
+//! Reading the memory of the running game.
+
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::error::{Error, Result, optional};
+
+/// Addresses that a program can use. Any other value in a pointer field leads to no object.
+pub(crate) const USER_SPACE: Range<u64> = 0x1_0000..0x8000_0000_0000;
+pub(crate) const PAGE: usize = 0x1000;
+pub(crate) const MAX_READ: usize = 256 * 1024 * 1024;
+const SEARCH_CHUNK: usize = 4 * 1024 * 1024;
+const MAX_INSTANCES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    Read,
+    Write,
+}
+
+/// Memory pages of the same kind.
+pub(crate) struct Region {
+    pub base: u64,
+    pub size: u64,
+    /// Whether the game keeps its own objects here: readable, writable and shared with nobody.
+    pub private: bool,
+}
+
+/// The opened game. It is closed when this is dropped.
+pub(crate) trait Process {
+    /// Address of the executable image.
+    fn base(&self) -> u64;
+    /// Size of the executable image.
+    fn size(&self) -> u64;
+    /// Fills all of `buffer`, or returns `false`.
+    fn read(&self, address: u64, buffer: &mut [u8]) -> bool;
+    /// Returns whether all of `bytes` were written.
+    fn write(&self, address: u64, bytes: &[u8]) -> bool;
+    /// The region that contains `address`, or `None` behind the last one.
+    fn region(&self, address: u64) -> Option<Region>;
+}
+
+/// Reads from the opened game until the link is turned off.
+#[derive(Clone, Copy)]
+pub(crate) struct Memory<'a> {
+    pub process: &'a dyn Process,
+    pub stop: &'a AtomicBool,
+}
+
+impl<'a> Memory<'a> {
+    pub fn new(process: &'a dyn Process, stop: &'a AtomicBool) -> Self {
+        Self { process, stop }
+    }
+
+    pub fn read(&self, address: u64, buffer: &mut [u8]) -> Result<()> {
+        check_running(self.stop)?;
+        if self.process.read(address, buffer) {
+            return Ok(());
+        }
+        let size = buffer.len();
+        Err(format!("CK3 memory changed or became unreadable ({size} bytes requested).").into())
+    }
+
+    /// For sizes that come from the game or its executable, which is why they are limited.
+    pub fn bytes(&self, address: u64, size: usize) -> Result<Vec<u8>> {
+        if size > MAX_READ {
+            return Err("The CK3 memory read is invalid.".into());
+        }
+        let mut bytes = vec![0; size];
+        self.read(address, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Reads fields that belong together at once, so that they fit each other.
+    pub fn words<const N: usize>(&self, address: u64) -> Result<[u64; N]> {
+        let mut words = [[0; 8]; N];
+        self.read(address, words.as_flattened_mut())?;
+        Ok(words.map(u64::from_le_bytes))
+    }
+
+    pub fn u32(&self, address: u64) -> Result<u32> {
+        let mut bytes = [0; 4];
+        self.read(address, &mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    /// The pointer that is stored at `address`, if it is readable and can lead to an object.
+    pub fn pointer(&self, address: u64) -> Result<Option<u64>> {
+        let word = optional(self.words(address))?;
+        Ok(word
+            .map(|[pointer]| pointer)
+            .filter(|pointer| USER_SPACE.contains(pointer)))
+    }
+}
+
+pub(crate) fn check_running(stop: &AtomicBool) -> Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        Err(Error::Stopped)
+    } else {
+        Ok(())
+    }
+}
+
+/// Searches all of the game's own memory for objects that start with one of `vtables`.
+pub(crate) fn find_instances(memory: &Memory, vtables: [u64; 2]) -> Result<[Vec<u64>; 2]> {
+    let mut found = [Vec::new(), Vec::new()];
+    let mut buffer = vec![0; SEARCH_CHUNK];
+    let mut address = USER_SPACE.start;
+    while address < USER_SPACE.end
+        && let Some(region) = memory.process.region(address)
+    {
+        check_running(memory.stop)?;
+        let end = region.base.saturating_add(region.size);
+        if end <= address {
+            return Err("CK3’s memory-region enumeration did not advance.".into());
+        }
+        while region.private && address < end {
+            let size = SEARCH_CHUNK.min((end - address) as usize);
+            let chunk = &mut buffer[..size];
+            // A region that is released meanwhile cannot supply a trusted object.
+            if optional(memory.read(address, chunk))?.is_some() {
+                for (index, word) in chunk.as_chunks().0.iter().enumerate() {
+                    let word = u64::from_le_bytes(*word);
+                    let Some(class) = vtables.iter().position(|vtable| *vtable == word) else {
+                        continue;
+                    };
+                    found[class].push(address + index as u64 * 8);
+                    if found[class].len() > MAX_INSTANCES {
+                        return Err(Error::Ambiguous(
+                            "CK3 has too many possible interface objects; Live Game Link will not guess.",
+                        ));
+                    }
+                }
+            }
+            address += size as u64;
+        }
+        address = end;
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VTABLES: [u64; 2] = [0x1_4000_1000, 0x1_4000_2000];
+
+    /// Regions without gaps: their address, their bytes, and whether they are private and readable.
+    struct Heap(Vec<(u64, Vec<u8>, bool, bool)>);
+
+    impl Heap {
+        fn search(&self) -> Result<[Vec<u64>; 2]> {
+            find_instances(&Memory::new(self, &AtomicBool::new(false)), VTABLES)
+        }
+    }
+
+    impl Process for Heap {
+        fn base(&self) -> u64 {
+            0
+        }
+
+        fn size(&self) -> u64 {
+            0
+        }
+
+        fn read(&self, address: u64, buffer: &mut [u8]) -> bool {
+            let region = self.0.iter().rfind(|region| region.0 <= address).unwrap();
+            let bytes = &region.1[(address - region.0) as usize..];
+            buffer.copy_from_slice(&bytes[..buffer.len()]);
+            region.3
+        }
+
+        fn write(&self, _: u64, _: &[u8]) -> bool {
+            unreachable!("a search never writes")
+        }
+
+        fn region(&self, address: u64) -> Option<Region> {
+            let (base, bytes, private, _) = self.0.iter().find(|region| region.0 == address)?;
+            Some(Region {
+                base: *base,
+                size: bytes.len() as u64,
+                private: *private,
+            })
+        }
+    }
+
+    fn region(size: usize, objects: &[(usize, u64)]) -> Vec<u8> {
+        let mut bytes = vec![0; size];
+        for (at, vtable) in objects {
+            bytes[*at..at + 8].copy_from_slice(&vtable.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn finds_aligned_objects_in_private_memory() {
+        let [window, database] = VTABLES;
+        let large = SEARCH_CHUNK + PAGE;
+        let objects = [
+            (0, window),
+            (0x104, window), // not aligned
+            (SEARCH_CHUNK - 8, database),
+            (SEARCH_CHUNK, window),
+            (large - 8, window),
+        ];
+        let heap = Heap(vec![
+            (0x1_0000, region(PAGE, &[(0x10, window)]), false, true),
+            (0x1_1000, region(PAGE, &[(0x20, window)]), true, false),
+            (0x1_2000, region(large, &objects), true, true),
+        ]);
+        let start = 0x1_2000;
+        let expected = [
+            vec![start, start + SEARCH_CHUNK as u64, start + large as u64 - 8],
+            vec![start + SEARCH_CHUNK as u64 - 8],
+        ];
+        assert_eq!(heap.search(), Ok(expected));
+    }
+
+    #[test]
+    fn refuses_more_objects_than_a_game_can_have() {
+        let objects: Vec<_> = (0..=MAX_INSTANCES)
+            .map(|index| (index * 8, VTABLES[0]))
+            .collect();
+        let allowed = Heap(vec![(0x1_0000, region(PAGE, &objects[1..]), true, true)]);
+        assert_eq!(
+            allowed.search().map(|[windows, _]| windows.len()),
+            Ok(MAX_INSTANCES)
+        );
+        let too_many = Heap(vec![(0x1_0000, region(PAGE, &objects), true, true)]);
+        assert!(matches!(too_many.search(), Err(Error::Ambiguous(_))));
+    }
+
+    #[test]
+    fn stops_when_the_regions_do_not_go_on() {
+        let empty = Heap(vec![(0x1_0000, Vec::new(), true, true)]);
+        assert!(
+            empty
+                .search()
+                .is_err_and(|error| error.to_string().contains("did not advance"))
+        );
+    }
+
+    #[test]
+    fn limits_a_read_before_it_happens() {
+        let (heap, stop) = (Heap(Vec::new()), AtomicBool::new(false));
+        let memory = Memory::new(&heap, &stop);
+        assert!(memory.bytes(0x1_0000, MAX_READ + 1).is_err());
+    }
+}
