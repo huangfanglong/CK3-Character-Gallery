@@ -97,10 +97,7 @@ pub(crate) fn load(executable: &Path, user_data: &[PathBuf], stop: &Stop) -> Res
         remember([&file.origin, &name, &text]);
         texts.push((name, text));
     }
-    Ok(GeneCatalog::parse(
-        &texts,
-        format!("{:x}", hash.finalize()),
-    )?)
+    GeneCatalog::parse(&texts, format!("{:x}", hash.finalize()), stop)
 }
 
 struct GeneFile {

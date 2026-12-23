@@ -117,6 +117,8 @@ impl Engine {
     pub fn import(&mut self, game: &Game, stop: &Stop) -> Result<Import> {
         check_game(game)?;
         self.undo = None;
+        // An older change could still write its DNA, or take it back.
+        drop(begin_change(&self.changes, stop)?);
         let (session, process) = self.open_game(game, Access::Read, false, stop)?;
         let memory = Memory::new(&*process, stop);
         let character = session.read_character(&memory, false)?;
@@ -130,7 +132,7 @@ impl Engine {
     pub fn apply(&mut self, game: &Game, dna: &str, stop: &Stop) -> Result<Applied> {
         check_game(game)?;
         self.undo = None;
-        // The DNA that is there now has to be the original for Undo, so an older change ends first.
+        // The DNA that is read here has to be the original for Undo, so an older change ends first.
         drop(begin_change(&self.changes, stop)?);
         let (session, process) = self.open_game(game, Access::Read, false, stop)?;
         let memory = Memory::new(&*process, stop);

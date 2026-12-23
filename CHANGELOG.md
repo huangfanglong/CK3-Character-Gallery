@@ -20,12 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - Live Game Link now finds mods whose folder is given relative to CK3's folder in Documents.
-- The capture window no longer closes when CK3 changes its size while you frame a portrait.
 - A change that could not be saved no longer takes later changes or portraits with it.
 - An editor you are typing in no longer closes when an import or a duplicate is finished.
 - Your last change is no longer lost when Windows shuts down right after it.
 - Portraits taken from CK3 no longer contain a black picture when Windows delivers one for a moment.
-- Turning Live Game Link off while it writes DNA now says how that ended.
 - Import, Apply and Undo no longer wait for a long search of CK3, or fail because of it.
 - A game dock that you turned off no longer appears when its settings are in use at launch.
 - The README names the folder of your archive correctly.

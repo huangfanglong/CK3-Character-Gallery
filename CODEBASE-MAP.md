@@ -102,7 +102,7 @@ The dock allows one action at a time (`LinkWork` in `dock/link.rs`): a second Ap
 
 - An action ends the search that looks for the open character all the time, so it does not wait for it.
 - Every step before a write asks `Stop` (`process.rs`) whether the request has to end: the link was turned off, something newer goes first, or its 90 seconds are over. They begin when the thread begins with the request. A write never asks, so no time limit can cut it off.
-- A thread that has not asked for a minute is stuck in a call to Windows. `LiveLink::leave_stuck_thread` leaves it behind and goes on with a new one. The next write waits until a write that was left behind is over (`changes` in `engine.rs`).
+- A thread that has an open request but has not asked for a minute is stuck in a call to Windows (`Pulse` in `process.rs`). `LiveLink::leave_stuck_thread` leaves it behind, or replaces it if it has ended. The next import or write waits until a write that was left behind is over (`changes` in `engine.rs`).
 
 ## The dock
 

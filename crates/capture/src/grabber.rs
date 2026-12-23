@@ -26,8 +26,10 @@ const GONE: &str = "The CK3 capture window is no longer available.";
 pub(crate) const CHANGED: &str = "CK3 capture resolution changed.";
 pub(crate) const NO_PICTURE: &str = "The detected CK3 window cannot be captured. Use windowed or borderless mode and keep it visible.";
 
-/// How often a blank picture is taken again, and the pause before that.
+/// How often a blank picture is taken again, and the pause before that. The first retry has always
+/// been enough so far, so a recording leaves it at that.
 const RETRIES: usize = 4;
+pub(crate) const RETRIES_IN_RECORDING: usize = 1;
 const RETRY_PAUSE: Duration = Duration::from_millis(5);
 
 /// An open window that may be the game.
@@ -85,6 +87,8 @@ pub struct Grabber {
     client: Size,
     drawn: Option<Canvas>,
     scaled: Option<Canvas>,
+    /// How often a blank picture is taken again.
+    pub(crate) retries: usize,
     /// The last picture was blank, also after all the retries.
     stays_blank: bool,
 }
@@ -103,6 +107,7 @@ impl Grabber {
             client,
             drawn: None,
             scaled: None,
+            retries: RETRIES,
             stays_blank: false,
         })
     }
@@ -130,8 +135,9 @@ impl Grabber {
 
     /// Takes a picture of the frame, or of everything, and scales it to the given size.
     pub fn grab(&mut self, crop: Option<Crop>, width: u32, height: u32) -> Result<Frame, String> {
-        let mut stays_blank = self.stays_blank;
-        let frame = take_until_visible(&mut stays_blank, || self.take(crop, width, height))?;
+        let (retries, mut stays_blank) = (self.retries, self.stays_blank);
+        let take = || self.take(crop, width, height);
+        let frame = take_until_visible(retries, &mut stays_blank, take)?;
         self.stays_blank = stays_blank;
         Ok(frame)
     }
@@ -196,6 +202,7 @@ impl Grabber {
 /// error, above all soon after its window was opened. The next picture is usually right. If the game
 /// really has only one color, just the first of its pictures takes longer.
 fn take_until_visible(
+    retries: usize,
     stays_blank: &mut bool,
     mut take: impl FnMut() -> Result<Frame, String>,
 ) -> Result<Frame, String> {
@@ -204,7 +211,7 @@ fn take_until_visible(
         pixels.iter().all(|pixel| *pixel == pixels[0])
     };
     let mut frame = take()?;
-    for _ in 0..RETRIES {
+    for _ in 0..retries {
         if *stays_blank || !is_blank(&frame) {
             break;
         }
@@ -359,9 +366,9 @@ mod tests {
 
     /// Takes pictures of two pixels with these brightnesses until one is good enough. Returns how
     /// many were taken.
-    fn take(stays_blank: &mut bool, pictures: &[[u8; 2]]) -> usize {
+    fn take(retries: usize, stays_blank: &mut bool, pictures: &[[u8; 2]]) -> usize {
         let mut taken = 0;
-        let frame = take_until_visible(stays_blank, || {
+        let frame = take_until_visible(retries, stays_blank, || {
             let [left, right] = pictures[taken];
             taken += 1;
             Ok(Frame {
@@ -378,16 +385,26 @@ mod tests {
     #[test]
     fn a_blank_picture_is_taken_again() {
         let mut stays_blank = false;
-        assert_eq!(take(&mut stays_blank, &[[0, 7]]), 1);
-        assert_eq!(take(&mut stays_blank, &[[0, 0], [255, 255], [0, 9]]), 3);
-        assert!(!stays_blank);
-        assert_eq!(take(&mut stays_blank, &[[0, 0]; 5]), 5);
-        let once = take(&mut stays_blank, &[[0, 0]]);
-        assert_eq!(once, 1, "the game really is black");
-        assert_eq!(take(&mut stays_blank, &[[3, 0]]), 1);
-        assert_eq!(take(&mut stays_blank, &[[0, 0], [0, 4]]), 2);
-        let gone = take_until_visible(&mut stays_blank, || Err(GONE.into()));
+        let mut take = |pictures: &[[u8; 2]]| take(RETRIES, &mut stays_blank, pictures);
+        assert_eq!(take(&[[0, 7]]), 1);
+        assert_eq!(take(&[[0, 0], [255, 255], [0, 9]]), 3);
+        assert_eq!(take(&[[0, 0]; 5]), 5, "the last one was not blank");
+        assert_eq!(take(&[[0, 0]]), 1, "the game really is black");
+        assert_eq!(take(&[[3, 0]]), 1);
+        assert_eq!(take(&[[0, 0], [0, 4]]), 2);
+        let gone = take_until_visible(RETRIES, &mut stays_blank, || Err(GONE.into()));
         assert_eq!(gone.unwrap_err(), GONE);
+    }
+
+    #[test]
+    fn a_recording_loses_little_time_to_blank_pictures() {
+        let mut stays_blank = false;
+        let mut take =
+            |pictures: &[[u8; 2]]| take(RETRIES_IN_RECORDING, &mut stays_blank, pictures);
+        assert_eq!(take(&[[0, 0], [0, 9]]), 2);
+        assert_eq!(take(&[[0, 0], [0, 0]]), 2);
+        assert_eq!(take(&[[0, 0]]), 1, "the game really is black");
+        assert_eq!(take(&[[5, 0]]), 1);
     }
 
     #[test]

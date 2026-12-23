@@ -285,9 +285,11 @@ fn find_keyword_token(memory: &Memory, image: &Image, keyword: &str) -> Result<u
     };
     let mut tokens = BTreeSet::new();
     for name in find_all(&bytes, format!("\0{keyword}\0").as_bytes()) {
+        memory.stop.check()?;
         let pointer = (rdata.address + name as u64 + 1).to_le_bytes();
         for at in find_all(&bytes, &pointer).filter_map(|name| name.checked_sub(8)) {
             let Some(token) = entry(at) else { continue };
+            memory.stop.check()?;
             // A pair that only looks like an entry has no neighbors.
             let is_entry = |at: &usize| entry(*at).is_some();
             let before = (1..MAX_ENTRIES).map_while(|count| at.checked_sub(count * ENTRY));

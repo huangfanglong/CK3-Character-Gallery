@@ -566,8 +566,12 @@ fn the_dock_does_not_wait_forever_for_the_clipboard() {
     /* This answers the first request, which is too late, and the one of the second try. */
     send(&mut test, Command::RetryLink);
     test.clipboard(&ClipboardContent::new(dna()));
-    test.rt.frame(60.0);
-    assert!(test.s().dock.shown.busy, "the link itself limits its time");
+    test.rt.frame(11.0);
+    assert_eq!(panel(&test), Panel::Compact, "the clipboard did answer");
+    let session = test.s().dock.link_session;
+    test.rt
+        .update(move |s, _| s.dna_applied(session, Ok(applied())));
+    assert!(!test.s().dock.shown.busy && test.s().dock.applied.is_some());
 }
 
 #[test]

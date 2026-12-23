@@ -56,7 +56,8 @@ fn read_date(text: &str) -> Option<f64> {
     let seconds = parts.next().unwrap_or("00");
     let (whole, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
     read_number(whole, 2..=2, 0..=59)?;
-    if parts.next().is_some() || !fraction.bytes().all(|digit| digit.is_ascii_digit()) {
+    let is_fraction = !fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit());
+    if parts.next().is_some() || !is_fraction {
         return None;
     }
     let minutes = ((first + day - 1) * 24 + hours) * 60 + minutes - read_offset(offset)?;
@@ -65,11 +66,13 @@ fn read_date(text: &str) -> Option<f64> {
 
 /// The minutes in `Z`, `+01:00`, `-0530`, `+01` or an empty text.
 fn read_offset(text: &str) -> Option<i64> {
-    if matches!(text, "" | "Z" | "z") {
-        return Some(0);
-    }
-    let sign = if text.starts_with('-') { -1 } else { 1 };
-    let (hours, minutes) = text.get(1..)?.split_at_checked(2)?;
+    let (sign, digits) = match text.split_at_checked(1) {
+        None | Some(("Z" | "z", "")) => return Some(0),
+        Some(("+", digits)) => (1, digits),
+        Some(("-", digits)) => (-1, digits),
+        _ => return None,
+    };
+    let (hours, minutes) = digits.split_at_checked(2)?;
     let hours = read_number(hours, 2..=2, 0..=23)?;
     let minutes = match minutes {
         "" => 0,

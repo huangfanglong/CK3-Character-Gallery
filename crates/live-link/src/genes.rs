@@ -1,6 +1,7 @@
 //! The genes that an installation defines, read from CK3's script files.
 
-use crate::error::dna_error;
+use crate::error::{self, dna_error};
+use crate::process::Stop;
 
 const MAX_FILE: usize = 8_000_000;
 const MAX_DEPTH: usize = 64;
@@ -79,10 +80,11 @@ pub(crate) struct GeneCatalog {
 
 impl GeneCatalog {
     /// Expects the name and text of each file, in the order in which CK3 reads them.
-    pub fn parse(files: &[(String, String)], hash: String) -> Result<Self, String> {
+    pub fn parse(files: &[(String, String)], hash: String, stop: &Stop) -> error::Result<Self> {
         let too_many = || dna_error("the installation gene count is unsupported.");
         let mut genes: Vec<Gene> = Vec::new();
         for (file, text) in files {
+            stop.check()?;
             for group in parse_script(text)? {
                 let (key, is_color) = match group.key {
                     Some(key @ "color_genes") => (key, true),
@@ -92,28 +94,27 @@ impl GeneCatalog {
                     _ => continue,
                 };
                 let Some(nodes) = group.children() else {
-                    return Err(dna_error(format_args!(
-                        "{key} is not a gene block in {file}."
-                    )));
+                    let problem = format_args!("{key} is not a gene block in {file}.");
+                    return Err(dna_error(problem).into());
                 };
                 for node in nodes {
                     let gene = Gene::parse(node, is_color, file)?;
                     match genes.iter().position(|other| other.name == gene.name) {
                         Some(at) if genes[at].is_color != is_color => {
                             let problem = "changes its gene representation between overrides.";
-                            return Err(dna_error(format_args!("{} {problem}", gene.name)));
+                            return Err(dna_error(format_args!("{} {problem}", gene.name)).into());
                         }
                         /* CK3 replaces an overridden definition in place. Moving it to the end
                         would misalign every following value of the live array. */
                         Some(at) => genes[at] = gene,
-                        None if genes.len() == MAX_GENES => return Err(too_many()),
+                        None if genes.len() == MAX_GENES => return Err(too_many().into()),
                         None => genes.push(gene),
                     }
                 }
             }
         }
         if genes.is_empty() {
-            Err(too_many())
+            Err(too_many().into())
         } else {
             Ok(Self { genes, hash })
         }
@@ -290,9 +291,11 @@ fn unquoted(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simulation::RUNNING;
 
     fn parse(text: &str) -> Result<GeneCatalog, String> {
-        GeneCatalog::parse(&[("test.txt".to_owned(), text.to_owned())], String::new())
+        let files = [("test.txt".to_owned(), text.to_owned())];
+        GeneCatalog::parse(&files, String::new(), &RUNNING).map_err(|error| error.to_string())
     }
 
     fn problem(text: &str) -> String {

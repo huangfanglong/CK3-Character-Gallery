@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Threading::{
 use crate::encoder::Encoder;
 use crate::frame::Frame;
 use crate::geometry::Crop;
-use crate::grabber::Grabber;
+use crate::grabber::{Grabber, RETRIES_IN_RECORDING};
 use crate::loops::{LoopFinder, SETTINGS};
 use crate::mp4;
 use crate::pace::{Clock, Pace, SystemClock};
@@ -121,7 +121,12 @@ fn record_window(
     let mut grabber = Grabber::open(hwnd)?;
     let search_time = Duration::from_secs(loop_search_seconds(seconds.into()).into());
     let end = record(
-        || grabber.grab(Some(crop), PORTRAIT_SIZE, PORTRAIT_SIZE),
+        || {
+            let picture = grabber.grab(Some(crop), PORTRAIT_SIZE, PORTRAIT_SIZE);
+            // From now on, taking one again must not cost the turn of the next one.
+            grabber.retries = RETRIES_IN_RECORDING;
+            picture
+        },
         |picture, time| encoder.encode(picture, time),
         SystemClock::start(),
         search_time,
@@ -568,6 +573,45 @@ mod tests {
         let color = &shown[0].pixels[..4];
         let is = |expected: [u8; 4]| color.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 8);
         assert!(is(BACKGROUND) || is(BAR), "{color:?}");
+    }
+
+    /// The whole portrait has one color for a while, for example because the game fades out.
+    #[test]
+    fn a_recording_goes_on_while_the_game_is_blank() {
+        let start_time = Instant::now();
+        let window = TestWindow::open("Test", 640, 480, move |painter| {
+            let area = |x, width| Rect {
+                x,
+                y: 0,
+                width,
+                height: painter.height,
+            };
+            painter.fill(area(0, painter.width), BACKGROUND);
+            if start_time.elapsed().as_millis() % 1_000 < 500 {
+                painter.fill(area(painter.width / 2 - 60, 120), BAR);
+            }
+        });
+        let Some((recorder, events, _)) = start(&window) else {
+            return;
+        };
+        thread::sleep(Duration::from_millis(1_300));
+        recorder.press();
+        let video = events.iter().find_map(|event| match event {
+            Event::Finished(video) => Some(video),
+            Event::Failed(problem) => panic!("{problem}"),
+            _ => None,
+        });
+        let shown = player::shown(&video.expect("a video"));
+        let middle = (450 * 225 + 225) * 4;
+        let count = |expected: [u8; 4]| {
+            let is = |picture: &&Frame| {
+                let color = &picture.pixels[middle..middle + 4];
+                color.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 12)
+            };
+            shown.iter().filter(is).count()
+        };
+        let (bars, blank) = (count(BAR), count(BACKGROUND));
+        assert!(bars > 5 && blank > 5, "{bars} with the bar, {blank} blank");
     }
 
     #[test]

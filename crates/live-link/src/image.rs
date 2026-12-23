@@ -111,6 +111,7 @@ impl Image {
         never assume that both are in the same section. */
         for (section, bytes) in [(data, &variables), (rdata, &constants)] {
             for name in find_all(bytes, b".?AV") {
+                memory.stop.check()?;
                 let class = CLASSES.into_iter().find(|class| {
                     let rest = bytes[name..].strip_prefix(class.as_bytes());
                     rest.is_some_and(|rest| rest.starts_with(&[0]))
@@ -126,6 +127,9 @@ impl Image {
         // In front of a virtual table is a pointer to a locator, which leads to the descriptor.
         let mut vtables = Vec::new();
         for (index, word) in constants.as_chunks().0.iter().enumerate() {
+            if index % 0x1_0000 == 0 {
+                memory.stop.check()?;
+            }
             let locator = u64::from_le_bytes(*word)
                 .checked_sub(rdata.address)
                 .and_then(|offset| constants.get(usize::try_from(offset).ok()?..));

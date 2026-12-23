@@ -251,25 +251,42 @@ fn every_dialog_fits_into_the_smallest_window() {
     let mut test = Test::open(&court()).in_smallest_window();
     test.click("card-a");
     type Open = fn(&mut Gallery, &mut rune::Tx);
-    let dialogs: [(&str, Open); 6] = [
-        ("dialog-confirm", |s, _| s.start_crop(picture(), "a".into())),
-        ("dialog-confirm", |s, _| {
+    /* The last thing between the heading and the buttons, and the button that finishes. */
+    let dialogs: [(Option<&'static str>, &str, Open); 6] = [
+        (Some("crop-zoom"), "dialog-confirm", |s, _| {
+            s.start_crop(picture(), "a".into())
+        }),
+        (Some("mix-hue"), "dialog-confirm", |s, _| {
             s.customize_appearance();
             if let Some(Dialog::Appearance(edited)) = &mut s.dialog {
                 edited.toggle_mixing(ColorField::Glow);
             }
         }),
-        ("save-dna", |s, _| s.open_workbench(None)),
-        ("save-note", |s, tx| s.edit_notes(tx)),
-        ("dialog-confirm", |s, _| s.dialog = Some(Dialog::Licenses)),
-        ("dialog-confirm", |s, _| s.dialog = Some(Dialog::DockGuide)),
+        (Some("dna-editor"), "save-dna", |s, _| {
+            s.open_workbench(None)
+        }),
+        (Some("note-editor"), "save-note", |s, tx| s.edit_notes(tx)),
+        (None, "dialog-confirm", |s, _| {
+            s.dialog = Some(Dialog::Licenses)
+        }),
+        (None, "dialog-confirm", |s, _| {
+            s.dialog = Some(Dialog::DockGuide)
+        }),
     ];
-    for (last, open) in dialogs {
+    for (content, last, open) in dialogs {
         test.rt.update(open);
         test.frames();
-        /* Both are always there, wherever the content is scrolled to. */
-        test.is_seen("dialog-close");
-        test.is_seen(last);
+        for scrolled in [false, true] {
+            if let Some(content) = content.filter(|_| scrolled) {
+                test.can_be_seen(content);
+                let y = |key: &str| test.rt.find(key).unwrap().1;
+                let (above, below) = (y("dialog-close") + 16.0, y(last) - 26.0);
+                let y = y(content);
+                assert!((above..below).contains(&y), "{content} is covered at {y}");
+            }
+            test.is_seen("dialog-close");
+            test.is_seen(last);
+        }
         test.click(last);
         test.rt.update(|s, _| s.dialog = None);
         test.frames();

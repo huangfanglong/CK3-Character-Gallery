@@ -78,6 +78,26 @@ fn settings_survive_a_restart() {
     assert_eq!(Settings::load(&folder, None).unwrap(), settings);
 }
 
+/// New frames join those of version 4, also for a picture of the same size.
+#[test]
+fn both_kinds_of_portrait_frames_are_kept_apart() {
+    let folder = TestFolder::new();
+    let frame = |size| CaptureFrame {
+        center_x: 0.5,
+        center_y: 0.5,
+        size,
+    };
+    let settings = Settings {
+        capture_frames: [((1920, 1080), frame(0.25)), ((1600, 900), frame(0.5))].into(),
+        ..settings_of_version_4()
+    };
+    settings.save(&folder).unwrap();
+    let saved = read_json(&folder.join("gallery-settings.json"));
+    assert_eq!(saved["captureFrames"]["1920x1080"]["size"], 0.25);
+    assert_eq!(saved["wholeWindowFrames"]["1920x1080"]["size"], 0.75);
+    assert_eq!(Settings::load(&folder, None).unwrap(), settings);
+}
+
 #[test]
 fn unusable_settings_are_replaced_one_by_one() {
     let folder = TestFolder::new();

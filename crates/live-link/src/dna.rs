@@ -358,7 +358,7 @@ fn split_part(text: &str) -> (Part<'_>, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::simulation::encode_base64;
+    use crate::simulation::{RUNNING, encode_base64};
 
     /// Three colors, 20 shapes and an accessory. The newer version has two shapes in another order
     /// and gives their templates other numbers.
@@ -382,7 +382,8 @@ mod tests {
             "accessory_genes={ eye_accessory={ none={ index=0 } } }",
         ];
         let files = files.map(|text| ("test.txt".to_owned(), text.to_owned()));
-        GeneCatalog::parse(&files, String::new()).unwrap()
+        let catalog = GeneCatalog::parse(&files, String::new(), &RUNNING);
+        catalog.unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// A text for the older version, in which every gene has the same strengths.

@@ -279,11 +279,11 @@ fn visible_frame(hwnd: HWND) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::window::{TestWindow, corners};
+    use crate::testing::window::{TestWindow, corners, create, wide};
     use std::cell::RefCell;
     use std::time::Duration;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SW_HIDE, SW_MINIMIZE, SW_RESTORE, ShowWindow,
+        DestroyWindow, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SetParent, ShowWindow, WS_VISIBLE,
     };
 
     fn game(hwnd: isize, x: i32) -> Game {
@@ -363,6 +363,27 @@ mod tests {
             window.run(|hwnd| unsafe { ShowWindow(hwnd, SW_RESTORE) });
             assert!(game_in(hwnd, name).is_some());
         }
+    }
+
+    #[test]
+    fn a_window_is_measured_even_if_its_visible_part_is_unknown() {
+        let window = TestWindow::open("Test", 400, 300, corners);
+        let (whole, picture) = window_and_picture(window.hwnd).unwrap();
+        assert_eq!((picture.width, picture.height), (400, 300));
+        assert!(whole.width >= 400 && whole.height > 300, "{whole:?}");
+        // Windows only knows the visible part of windows that are not inside another one.
+        let (known, measured, place) = window.run(|hwnd| unsafe {
+            let inner = create(&wide("Inside"), WS_VISIBLE, 100, 50);
+            SetParent(inner, hwnd);
+            let place = Placement::of(inner).unwrap();
+            let measured = window_and_picture(inner as isize);
+            let known = visible_frame(inner);
+            DestroyWindow(inner);
+            (known, measured, place)
+        });
+        assert_eq!(known, None);
+        assert_eq!(measured, Some((place.window, place.client)));
+        assert_eq!(window_and_picture(0), None);
     }
 
     #[test]

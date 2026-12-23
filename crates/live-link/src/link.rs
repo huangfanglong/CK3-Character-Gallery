@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::engine::Engine;
 use crate::error::{Error, Result};
-use crate::process::{Stop, TOO_LATE, lock};
+use crate::process::{Pulse, Stop, lock};
 use crate::{Applied, Game, Import, Target};
 
 const TURNED_OFF: &str = "Live Game Link is turned off.";
@@ -25,8 +25,8 @@ const MAX_MESSAGE: usize = 600;
 const LIMIT: Duration = Duration::from_secs(90);
 const SEARCH_LIMIT: Duration = Duration::from_secs(600);
 
-/// A request that has not even looked for its end for so long is stuck in a call to Windows. The
-/// longest work in between takes seconds.
+/// A request that has not even looked for its end for so long is stuck in a call to Windows. All
+/// longer work looks for it in between.
 const SILENCE: Duration = Duration::from_secs(60);
 
 /// How long dropping the link waits for a change of DNA that has begun.
@@ -64,8 +64,7 @@ struct Worker {
     /// Without this, the thread ends after the last request.
     jobs: Option<Sender<Job>>,
     thread: JoinHandle<()>,
-    /// When the request it works on asked last whether it has to end.
-    asked: Arc<Mutex<Option<Instant>>>,
+    pulse: Arc<Pulse>,
 }
 
 impl Worker {
@@ -82,7 +81,7 @@ impl Worker {
         Self {
             jobs: Some(jobs),
             thread: thread.spawn(work).expect("Windows can start a thread"),
-            asked: Arc::default(),
+            pulse: Arc::default(),
         }
     }
 }
@@ -109,15 +108,15 @@ impl LiveLink {
         }
     }
 
-    /// Goes on with a new thread if the old one is stuck, because a call to Windows does not come
-    /// back from the game. Call this about once a second while an answer is missing.
+    /// Goes on with a new thread if the old one has ended, or is stuck because a call to Windows
+    /// does not come back. Call this about once a second while an answer is missing.
     ///
     /// Requests that were not answered yet are answered late or never. The result is what the user
-    /// has to know about the one that got stuck. If it was changing DNA, the next change waits until
-    /// that is over.
+    /// has to know about the one that got stuck. If it was changing DNA, the next import or change
+    /// waits until that is over.
     pub fn leave_stuck_thread(&mut self) -> Option<&'static str> {
-        let is_stuck = lock(&self.worker.asked).is_some_and(|asked| asked.elapsed() > self.silence);
-        if !is_stuck {
+        let (silence, problem) = self.worker.pulse.silence()?;
+        if silence <= self.silence && !self.worker.thread.is_finished() {
             return None;
         }
         let was_on = lock(&self.turned_off).is_some();
@@ -129,7 +128,7 @@ impl LiveLink {
         Some(if is_changing {
             WRITE_UNCONFIRMED
         } else {
-            TOO_LATE
+            problem
         })
     }
 
@@ -214,7 +213,7 @@ impl LiveLink {
         lock(&self.gives_way).store(true, Ordering::Relaxed);
     }
 
-    /// `interrupted` is the message for a request that ends because of a bug in this crate.
+    /// `interrupted` is the message for a request that ends because of a bug.
     fn request<T: 'static>(
         &self,
         gives_way: Arc<AtomicBool>,
@@ -224,7 +223,8 @@ impl LiveLink {
         reply: impl FnOnce(Result<T, String>) + Send + 'static,
     ) {
         let turned_off = lock(&self.turned_off).clone();
-        let asked = self.worker.asked.clone();
+        let pulse = self.worker.pulse.clone();
+        pulse.request_made();
         self.send(Box::new(move |engine| {
             let result = match turned_off {
                 None => Err(TURNED_OFF.into()),
@@ -234,28 +234,28 @@ impl LiveLink {
                         turned_off,
                         gives_way,
                         deadline: Some(Instant::now() + limit),
-                        asked,
+                        pulse: pulse.clone(),
                     };
                     let action = AssertUnwindSafe(|| {
                         stop.check()?;
                         action(engine, &stop)
                     });
-                    let result = catch_unwind(action).unwrap_or_else(|_| {
+                    catch_unwind(action).unwrap_or_else(|_| {
                         engine.reset();
                         Err(interrupted.into())
-                    });
-                    *lock(&stop.asked) = None;
-                    result
+                    })
                 }
             };
             let message = |error: Error| error.to_string().chars().take(MAX_MESSAGE).collect();
+            pulse.request_done(interrupted);
             reply(result.map_err(message));
+            pulse.request_answered();
         }));
     }
 
     fn send(&self, job: Job) {
         if let Some(jobs) = &self.worker.jobs {
-            // The thread only ends early if a reply panicked. Then nothing can be answered.
+            // The thread only ends early if a reply panicked, which `leave_stuck_thread` notices.
             let _ = jobs.send(job);
         }
     }
@@ -283,7 +283,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::process::Access;
+    use crate::process::{Access, TOO_LATE};
     use crate::simulation::{Event, STATICS, Simulation};
 
     /// Much longer than any answer takes.
@@ -590,21 +590,108 @@ mod tests {
         assert_eq!(wait(&waiting).unwrap_err(), WAS_TURNED_OFF);
     }
 
+    /// Waits until the link notices that its thread does not go on.
+    fn leave_thread(link: &mut LiveLink) -> &'static str {
+        let start = Instant::now();
+        loop {
+            if let Some(problem) = link.leave_stuck_thread() {
+                return problem;
+            }
+            assert!(start.elapsed() < PATIENCE, "it is not noticed");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_thread_that_never_begins_is_left_behind() {
+        let simulation = Simulation::new();
+        let game = &simulation.game;
+        let (go_on, may_go_on) = channel::<()>();
+        let (first, engines) = (Mutex::new(Some(may_go_on)), simulation.engines());
+        let mut link = LiveLink::start(move || {
+            let held = first.lock().unwrap().take();
+            if let Some(may_go_on) = held {
+                let _ = may_go_on.recv();
+            }
+            engines()
+        });
+        link.set_enabled(true);
+        link.silence = MOMENT;
+        thread::sleep(MOMENT * 2);
+        assert_eq!(link.leave_stuck_thread(), None, "it has nothing to do");
+        let waiting = ask(|reply| link.import(game.clone(), reply));
+        assert_eq!(leave_thread(&mut link), TOO_LATE);
+        link.silence = SILENCE;
+        assert!(wait(&ask(|reply| link.import(game.clone(), reply))).is_ok());
+        drop(go_on);
+        assert_eq!(wait(&waiting).unwrap_err(), WAS_TURNED_OFF);
+    }
+
+    #[test]
+    fn a_thread_that_ended_is_replaced() {
+        let simulation = Simulation::new();
+        let game = &simulation.game;
+        let mut link = link(&simulation);
+        link.set_enabled(true);
+        let dna = changed_dna(&link, game);
+        // Nobody hears that this worked.
+        link.apply(game.clone(), dna, |_| panic!("a bug that this test wants"));
+        assert_eq!(leave_thread(&mut link), WRITE_INTERRUPTED);
+        assert_eq!(simulation.state().writes.len(), 1);
+
+        link.import(game.clone(), |_| panic!("a bug that this test wants"));
+        // One of them is waiting already, and the other one comes when nobody listens any more.
+        for _ in 0..2 {
+            let lost = ask(|reply| link.import(game.clone(), reply));
+            assert!(lost.recv_timeout(PATIENCE).is_err());
+        }
+        assert_eq!(leave_thread(&mut link), READ_INTERRUPTED);
+        assert!(wait(&ask(|reply| link.import(game.clone(), reply))).is_ok());
+        assert_eq!(link.leave_stuck_thread(), None);
+    }
+
+    /// A link that left a thread behind while that changes DNA. The receiver gets the answer that
+    /// is no longer waited for, and the sender lets the change go on.
+    fn link_with_lost_change(
+        simulation: &Simulation,
+    ) -> (
+        LiveLink,
+        String,
+        Receiver<Result<Applied, String>>,
+        Sender<()>,
+    ) {
+        let game = &simulation.game;
+        let (has_begun, go_on) = simulation.hold_write();
+        let mut link = link(simulation);
+        link.set_enabled(true);
+        let dna = changed_dna(&link, game);
+        let left_behind = ask(|reply| link.apply(game.clone(), dna.clone(), reply));
+        has_begun.recv_timeout(PATIENCE).unwrap();
+        link.silence = MOMENT;
+        assert_eq!(leave_thread(&mut link), WRITE_UNCONFIRMED);
+        link.silence = SILENCE;
+        (link, dna, left_behind, go_on)
+    }
+
+    #[test]
+    fn an_import_waits_for_a_change_that_was_left_behind() {
+        let simulation = Simulation::new();
+        let game = &simulation.game;
+        let (link, dna, _left_behind, go_on) = link_with_lost_change(&simulation);
+        // The search only needs the name, which no change of DNA touches.
+        assert!(wait(&ask(|reply| link.detect(game.clone(), false, reply))).is_ok());
+        let imported = ask(|reply| link.import(game.clone(), reply));
+        assert!(imported.recv_timeout(MOMENT * 2).is_err());
+        go_on.send(()).unwrap();
+        assert_eq!(wait(&imported).unwrap().dna, dna);
+    }
+
     #[test]
     fn a_new_change_waits_for_one_that_was_left_behind() {
         let simulation = Simulation::new();
         let game = &simulation.game;
-        let (has_begun, go_on) = simulation.hold_write();
-        let mut link = link(&simulation);
-        link.set_enabled(true);
-        let first = changed_dna(&link, game);
+        let (link, first, left_behind, go_on) = link_with_lost_change(&simulation);
         let second = first.replace("\"shape_pos\" 211", "\"shape_pos\" 77");
-        let left_behind = ask(|reply| link.apply(game.clone(), first, reply));
-        has_begun.recv_timeout(PATIENCE).unwrap();
-        link.silence = MOMENT;
-        thread::sleep(MOMENT * 2);
-        assert_eq!(link.leave_stuck_thread(), Some(WRITE_UNCONFIRMED));
-
         let opened = simulation.state().opened.len();
         let applied = ask(|reply| link.apply(game.clone(), second, reply));
         assert!(applied.recv_timeout(MOMENT * 2).is_err());

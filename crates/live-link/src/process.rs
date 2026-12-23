@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result, optional};
 
@@ -57,14 +57,13 @@ pub(crate) struct Stop {
     /// Raised when something newer goes first.
     pub gives_way: Arc<AtomicBool>,
     pub deadline: Option<Instant>,
-    /// When the request asked last, which shows that it is not stuck.
-    pub asked: Arc<Mutex<Option<Instant>>>,
+    /// Hears every question, which shows that the request is not stuck.
+    pub pulse: Arc<Pulse>,
 }
 
 impl Stop {
     pub fn check(&self) -> Result<()> {
-        let now = Instant::now();
-        *lock(&self.asked) = Some(now);
+        let now = self.pulse.beat();
         let problem = if self.turned_off.load(Ordering::Relaxed) {
             TURNED_OFF
         } else if self.gives_way.load(Ordering::Relaxed) {
@@ -75,6 +74,68 @@ impl Stop {
             return Ok(());
         };
         Err(Error::Stopped(problem))
+    }
+}
+
+/// Tells whether a thread gets on with its requests. They count from the moment they are made until
+/// they are answered, so this also notices a thread that never begins, or ends in between.
+pub(crate) struct Pulse(Mutex<Beat>);
+
+#[derive(Clone, Copy)]
+struct Beat {
+    /// When something happened last.
+    at: Instant,
+    /// How many requests were not answered yet.
+    open: usize,
+    /// What the user has to know if nothing happens any more.
+    problem: &'static str,
+}
+
+impl Default for Pulse {
+    fn default() -> Self {
+        Self(Mutex::new(Beat {
+            at: Instant::now(),
+            open: 0,
+            problem: TOO_LATE,
+        }))
+    }
+}
+
+impl Pulse {
+    pub fn beat(&self) -> Instant {
+        let now = Instant::now();
+        lock(&self.0).at = now;
+        now
+    }
+
+    pub fn request_made(&self) {
+        let mut beat = lock(&self.0);
+        if beat.open == 0 {
+            beat.at = Instant::now();
+        }
+        beat.open += 1;
+    }
+
+    /// The work for a request is done, which may have changed DNA, and only its answer is missing.
+    /// `problem` is for the case that it never arrives.
+    pub fn request_done(&self, problem: &'static str) {
+        let mut beat = lock(&self.0);
+        (beat.at, beat.problem) = (Instant::now(), problem);
+    }
+
+    pub fn request_answered(&self) {
+        let mut beat = lock(&self.0);
+        *beat = Beat {
+            at: Instant::now(),
+            open: beat.open - 1,
+            problem: TOO_LATE,
+        };
+    }
+
+    /// For how long nothing has happened, and the problem behind it. `None` without open requests.
+    pub fn silence(&self) -> Option<(Duration, &'static str)> {
+        let beat = *lock(&self.0);
+        (beat.open > 0).then(|| (beat.at.elapsed(), beat.problem))
     }
 }
 
