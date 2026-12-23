@@ -159,7 +159,7 @@ pub fn card(s: &Gallery, place: Place, index: usize, look: CardLook) -> El {
     })
     .opacity(if dragged { 0.74 } else { 1.0 })
     .child(frame)
-    .child(info(character, hovered && !picking, look))
+    .child(info(character, !picking, look))
     .children(dragged.then(insertion_mark));
     let element = if picking {
         element.checked(picked)
@@ -262,7 +262,7 @@ fn picture(
     let top_right = if s.picked.is_some() {
         Some(pick_mark(picked))
     } else {
-        favorite(s, character, hovered, look.compact)
+        Some(favorite(s, character, look.compact))
     };
     el().w_full()
         .h(look.width / PORTRAIT_RATIO)
@@ -294,11 +294,15 @@ fn pick_mark(picked: bool) -> El {
     }
 }
 
-fn favorite(s: &Gallery, character: &Character, hovered: bool, compact: bool) -> Option<El> {
+/// Shows a button only while the pointer or the keyboard is on its card.
+fn on_demand(button: El, id: &str) -> El {
+    button
+        .group_opacity(0.0, 1.0)
+        .group_focus_within(format!("card-{id}"))
+}
+
+fn favorite(s: &Gallery, character: &Character, compact: bool) -> El {
     let is_favorite = s.is_favorite(&character.id);
-    if !is_favorite && !hovered {
-        return None;
-    }
     let (size, top) = if compact { (22.0, 6.0) } else { (26.0, 9.0) };
     let color = if is_favorite {
         rgb(0xfff0ac)
@@ -321,17 +325,20 @@ fn favorite(s: &Gallery, character: &Character, hovered: bool, compact: bool) ->
         .size(size, size)
         .center()
         .radius(9.0);
-    Some(
-        pressable(button, "favorite", label, move |s, tx| {
-            s.toggle_favorite(&id, tx)
-        })
-        .help(help)
-        .fill(rgba(0x16171d, 0.36))
-        .hover_fill(rgba(0x16171d, 0.62))
-        .border(1.0, rgba(0xffffff, 0.13))
-        .press_scale(0.93)
-        .child(star(is_favorite, 16.0, color)),
-    )
+    let button = pressable(button, "favorite", label, move |s, tx| {
+        s.toggle_favorite(&id, tx)
+    })
+    .help(help)
+    .fill(rgba(0x16171d, 0.36))
+    .hover_fill(rgba(0x16171d, 0.62))
+    .border(1.0, rgba(0xffffff, 0.13))
+    .press_scale(0.93)
+    .child(star(is_favorite, 16.0, color));
+    if is_favorite {
+        button
+    } else {
+        on_demand(button, &character.id)
+    }
 }
 
 fn cover_switch(character: &Character, cover: usize, count: usize) -> El {
@@ -369,7 +376,7 @@ fn cover_switch(character: &Character, cover: usize, count: usize) -> El {
         .child(turn("›", "Next cover portrait", true))
 }
 
-fn info(character: &Character, hovered: bool, look: CardLook) -> El {
+fn info(character: &Character, has_menu: bool, look: CardLook) -> El {
     let (name_size, title_size) = if look.compact {
         (BODY, CAPTION)
     } else {
@@ -388,20 +395,21 @@ fn info(character: &Character, hovered: bool, look: CardLook) -> El {
         title_look(title, character, rgb(0x8b8c97))
     });
     let id = character.id.clone();
-    let more = hovered.then(|| {
+    let more = has_menu.then(|| {
         let button = row()
             .absolute(0.0, 7.0)
             .size(22.0, 22.0)
             .center()
             .radius(10.0);
         let label = format!("Manage {}", character.name);
-        pressable(button, "more", label, move |s, tx| {
+        let button = pressable(button, "more", label, move |s, tx| {
             s.select_quietly(&id, tx);
             s.manage();
         })
         .help("More actions")
         .hover_fill(rgba(0xffffff, 0.75))
-        .child(icon(&MORE, 16.0, rgb(0x757682)).group_color(ink()))
+        .child(icon(&MORE, 16.0, rgb(0x757682)).group_color(ink()));
+        on_demand(button, &character.id)
     });
     row()
         .w_full()

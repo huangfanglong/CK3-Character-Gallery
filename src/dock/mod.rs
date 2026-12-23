@@ -19,7 +19,7 @@ use rune::Tx;
 use crate::gallery::{Dialog, Gallery};
 use crate::live::{HOTKEYS, Phase, Place};
 use draft::Draft;
-use link::{Clipboard, LinkAction};
+use link::{Clipboard, LinkAction, LinkWork};
 pub use view::guide;
 pub use window::Surface;
 
@@ -138,7 +138,8 @@ pub struct Dock {
     /// The game behind the dock while a text field of the dock has the keyboard.
     editing: Option<Game>,
     panel: Panel,
-    busy: bool,
+    /// A new character is being saved or taken back.
+    saving: bool,
     draft: Option<Draft>,
     drafts: u64,
     clipboard: Clipboard,
@@ -150,6 +151,10 @@ pub struct Dock {
     next_look: f64,
     applied: Option<Applied>,
     applies: u64,
+    /// What the link does at the moment, and when the dock stops waiting for its answer.
+    link_work: Option<LinkWork>,
+    link_deadline: Option<f64>,
+    /// What "Try again" repeats after an error of the link.
     last_link_action: Option<LinkAction>,
     /// Rises when the link is turned off, so that late answers are ignored.
     link_session: u64,
@@ -178,42 +183,64 @@ impl Dock {
         self.game.as_ref().or(self.editing.as_ref())
     }
 
-    /// Ends everything that works for the dock, and waits for a change of DNA that has begun.
-    pub fn shut_down(&mut self) {
+    /// False while another program holds the file with the user's settings.
+    pub fn has_settings(&self) -> bool {
+        self.prefs_loaded
+    }
+
+    /// Whether something runs that the next command has to wait for.
+    fn is_busy(&self) -> bool {
+        self.saving || self.link_work.is_some()
+    }
+
+    /// Ends everything that works for the dock. Dropping the link waits for a change of DNA that
+    /// has begun.
+    pub fn shut_down(&mut self) -> Option<LiveLink> {
         self.guard = None;
         self.monitor = None;
         self.surface = None;
-        self.link = None;
+        self.link.take().inspect(|link| link.set_enabled(false))
     }
 }
 
 impl Gallery {
-    /// Begins once the archive is open.
-    pub fn start_dock(&mut self) {
-        let loaded = DockPreferences::load(&self.data_dir);
-        self.dock.prefs_loaded = loaded.is_ok();
-        self.dock.prefs = loaded.unwrap_or_default();
+    /// Begins once the archive is open. The dock runs with the defaults as long as another program
+    /// holds the file with its settings.
+    pub fn start_dock(&mut self, tx: &mut Tx) {
+        if self.load_dock_settings(tx).is_err() {
+            self.follow_game();
+            self.publish_dock();
+        }
+    }
+
+    /// Reads the dock's settings and carries them out.
+    pub fn load_dock_settings(&mut self, tx: &mut Tx) -> Result<(), String> {
+        self.dock.prefs = DockPreferences::load(&self.data_dir)?;
+        self.dock.prefs_loaded = true;
         if let Some(link) = &self.dock.link {
             link.set_enabled(self.dock.link_enabled());
         }
         if self.dock.prefs.enabled {
             self.follow_game();
+        } else {
+            self.stop_following_game(tx);
         }
         let undecided = self.dock.prefs.live_link == LinkChoice::Undecided;
-        if self.dock.prefs_loaded && undecided && self.dialog.is_none() {
+        if undecided && self.dialog.is_none() {
             self.dialog = Some(Dialog::LiveLinkConsent);
         }
         self.publish_dock();
+        Ok(())
     }
 
-    /// Changes the dock's settings, unless another program holds the file.
+    /// Changes the dock's settings, but never before the user's own were read.
     fn change_dock_prefs(
         &mut self,
+        tx: &mut Tx,
         change: impl FnOnce(&mut DockPreferences),
     ) -> Result<(), String> {
         if !self.dock.prefs_loaded {
-            self.dock.prefs = DockPreferences::load(&self.data_dir)?;
-            self.dock.prefs_loaded = true;
+            self.load_dock_settings(tx)?;
         }
         let mut changed = self.dock.prefs.clone();
         change(&mut changed);
@@ -224,7 +251,7 @@ impl Gallery {
 
     pub fn toggle_dock(&mut self, tx: &mut Tx) {
         let enabled = !self.dock.prefs.enabled;
-        if let Err(error) = self.change_dock_prefs(|prefs| prefs.enabled = enabled) {
+        if let Err(error) = self.change_dock_prefs(tx, |prefs| prefs.enabled = enabled) {
             return self.inform(error, tx);
         }
         if !enabled {
@@ -364,7 +391,7 @@ impl Gallery {
                 | Command::UndoApply
                 | Command::RetryLink
         );
-        if waits && self.dock.busy {
+        if waits && self.dock.is_busy() {
             return;
         }
         match command {
@@ -384,20 +411,21 @@ impl Gallery {
             Command::ViewInGallery => self.view_draft(tx),
             Command::Retry => self.retry_draft(tx),
             Command::ChooseCollection(name) => {
-                if let Err(error) = self.change_dock_prefs(|prefs| prefs.collection = name) {
+                if let Err(error) = self.change_dock_prefs(tx, |prefs| prefs.collection = name) {
                     self.inform(error, tx);
                 }
             }
             Command::SetPosition(position) => {
-                if let Err(error) = self.change_dock_prefs(|prefs| prefs.position = position) {
+                let change = |prefs: &mut DockPreferences| prefs.position = position;
+                if let Err(error) = self.change_dock_prefs(tx, change) {
                     self.inform(error, tx);
                 }
             }
             Command::SetLoopSeconds(seconds) => self.set_loop_seconds(seconds, tx),
             Command::Disable => self.toggle_dock(tx),
-            Command::Import => self.link_import(),
+            Command::Import => self.link_import(tx),
             Command::Apply => self.link_apply(tx),
-            Command::UndoApply => self.link_undo(),
+            Command::UndoApply => self.link_undo(tx),
             Command::CloseLinkError => self.close_link_error(),
             Command::RetryLink => self.retry_link(tx),
         }
@@ -405,7 +433,7 @@ impl Gallery {
     }
 
     fn dock_error(&mut self, message: impl Into<String>) {
-        self.dock.busy = false;
+        self.dock.saving = false;
         self.dock.panel = Panel::Error {
             message: message.into(),
             live: false,
@@ -435,10 +463,10 @@ impl Gallery {
 
     /// Without this, a renamed destination would look deleted, and later characters would go
     /// to another collection.
-    pub fn dock_collection_renamed(&mut self, old: &str, new: &str) {
+    pub fn dock_collection_renamed(&mut self, old: &str, new: &str, tx: &mut Tx) {
         if self.dock.prefs.collection == old {
             /* Not worth a message: the user did not change a setting. */
-            let _ = self.change_dock_prefs(|prefs| prefs.collection = new.to_owned());
+            let _ = self.change_dock_prefs(tx, |prefs| prefs.collection = new.to_owned());
             self.dock.prefs.collection = new.to_owned();
         }
         if let Some(draft) = self
@@ -467,6 +495,7 @@ impl Gallery {
             }
             tx.wake_after(std::time::Duration::from_millis(LOOK_INTERVAL_MS));
         }
+        self.give_up_on_link_if_late(now);
         if std::mem::take(&mut self.dock_changed) {
             self.publish_dock();
         }
@@ -485,6 +514,15 @@ impl Gallery {
         }
     }
 
+    /// The collection the dock names: where the character went that was just saved, or else where
+    /// the next one goes.
+    fn shown_destination(&self) -> String {
+        match (&self.dock.panel, &self.dock.draft) {
+            (Panel::Success { .. }, Some(draft)) => draft.collection.clone(),
+            _ => self.destination(),
+        }
+    }
+
     /// Sends the windows over the game what they have to show now.
     pub fn publish_dock(&mut self) {
         let collections: Vec<String> = self
@@ -499,9 +537,9 @@ impl Gallery {
         });
         let state = DockState {
             panel: self.dock_panel(),
-            busy: self.dock.busy,
+            busy: self.dock.is_busy(),
             collections: collections.into(),
-            collection: self.destination(),
+            collection: self.shown_destination(),
             position: self.dock.prefs.position,
             can_add: self.dock.clipboard.dna.is_some(),
             hotkey: HOTKEYS[0],

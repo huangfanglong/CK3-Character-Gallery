@@ -1,7 +1,7 @@
 //! The portrait files in the archive.
 
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf, absolute};
 
 use crate::files::file_error;
@@ -38,6 +38,29 @@ pub fn save_portrait(
     bytes: &[u8],
     extension: &str,
 ) -> Result<PathBuf, String> {
+    let write = |file: &mut File| file.write_all(bytes);
+    create_portrait(data_dir, character_id, extension, write)
+}
+
+/// Stores a copy of a picture file as it is.
+pub fn copy_portrait(
+    data_dir: &Path,
+    character_id: &str,
+    source: &Path,
+) -> Result<PathBuf, String> {
+    let extension = source.extension().unwrap_or("png".as_ref());
+    let extension = extension.to_string_lossy().to_lowercase();
+    let mut picture = File::open(source).map_err(file_error(source))?;
+    let copy = |file: &mut File| io::copy(&mut picture, file).map(drop);
+    create_portrait(data_dir, character_id, &extension, copy)
+}
+
+fn create_portrait(
+    data_dir: &Path,
+    character_id: &str,
+    extension: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<PathBuf, String> {
     let directory = image_directory(data_dir, character_id)?;
     fs::create_dir_all(&directory).map_err(file_error(&directory))?;
     let mut name = now();
@@ -51,7 +74,7 @@ pub fn save_portrait(
             }
             Err(error) => return Err(file_error(&path)(error)),
         };
-        if let Err(error) = file.write_all(bytes) {
+        if let Err(error) = write(&mut file) {
             drop(file);
             let _ = fs::remove_file(&path);
             return Err(file_error(&path)(error));

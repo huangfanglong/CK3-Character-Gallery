@@ -54,8 +54,11 @@ pub fn format_date(ms: Option<i64>) -> String {
     let Some(ms) = ms.filter(|&ms| ms > 0) else {
         return unknown();
     };
-    const FROM_1601_TO_1970_MS: i64 = 11_644_473_600_000;
-    let ticks = (ms + FROM_1601_TO_1970_MS) as u64 * 10_000;
+    const FROM_1601_TO_1970_MS: u64 = 11_644_473_600_000;
+    /* A file can name a day that Windows does not know any more. */
+    let Some(ticks) = (ms.unsigned_abs() + FROM_1601_TO_1970_MS).checked_mul(10_000) else {
+        return unknown();
+    };
     let file_time = FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
@@ -247,5 +250,8 @@ mod tests {
     fn dates_name_the_day() {
         assert!(format_date(Some(1_795_953_105_000)).contains("2026"));
         assert_eq!(format_date(None), "Not recorded");
+        for ms in [2_000_000_000_000_000, 8_640_000_000_000_000, i64::MAX] {
+            assert_eq!(format_date(Some(ms)), "Not recorded");
+        }
     }
 }

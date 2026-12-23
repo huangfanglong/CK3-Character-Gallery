@@ -602,7 +602,8 @@ fn live_link() -> El {
         )
 }
 
-/// The licenses of the software and fonts by others, which ask to be shipped with the program.
+/// The licenses of the program and of the software and fonts in it, which ask to be shipped with
+/// it.
 fn licenses() -> El {
     const TEXT: &str = include_str!("../../assets/LICENSES.txt");
     let words = text(TEXT)
@@ -625,7 +626,7 @@ fn licenses() -> El {
         .border(1.0, line_bright());
     sheet(700.0, 28.0)
         .child(corner_close())
-        .child(intro("LICENSES", "Software and fonts by others", None))
+        .child(intro("LICENSES", "This program and what it contains", None))
         .child(page)
         .child(buttons().child(
             primary_button("dialog-confirm", "Close", |s, tx| s.close_dialog(tx)).autofocus(),

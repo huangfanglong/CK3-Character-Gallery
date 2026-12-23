@@ -106,7 +106,7 @@ The program is `target/release/ck3-character-gallery.exe`.
 The Windows archive lives at:
 
 ```text
-%APPDATA%\CK3 Character Gallery\character_gallery_data\
+%APPDATA%\ck3-character-gallery\character_gallery_data\
   galleries.json
   images\
     <character_id>\

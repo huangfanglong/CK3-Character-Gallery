@@ -15,7 +15,7 @@ src/                 the program: one process, one UI thread
 crates/archive       files: collections, characters, portraits, settings, import and export
 crates/capture       CK3's window: finding, taking pictures, recording loops, the pointer guard
 crates/live-link     CK3's memory: reading and writing the DNA of the open character
-crates/licenses      a tool that collects the licenses of all libraries
+crates/licenses      a tool that collects the licenses of the program and all libraries
 ```
 
 The three libraries know nothing about the user interface or about each other. They block, or answer on a thread of their own. `src/` brings their answers back to the UI thread.
@@ -25,13 +25,15 @@ The three libraries know nothing about the user interface or about each other. T
 1. A view in `src/ui/` or `src/dock/view.rs` calls a method of `Gallery` (`src/gallery/`).
 2. The method changes the state. The next frame shows it at once.
 3. `Gallery::save` hands a copy of the archive to the one saver thread (`Saver` in `archive_io.rs`), which writes one save after the other.
-4. If saving fails, the callback of `save` takes back its own change and nothing else. Text that was typed stays, and the next save contains it.
+4. If saving fails, the callback of `save` takes back its own change and nothing else. What the user entered about a character, such as names, notes, DNA and colors, stays, and the next save contains it.
 
 Every save writes the whole archive. So a change has only failed if all later saves fail as well, and `Gallery::saved` waits for them before it takes anything back, the newest change first. Portrait files are deleted after that, because a character that comes back needs them.
 
-Everything else that touches files or the game runs through `Gallery::in_background`. Its result arrives in a closure on the UI thread, which has to expect that the user went on meanwhile: characters can be gone and dialogs closed. While a dialog is open, such a result must not change what is selected.
+Everything else that touches files or the game runs through `Gallery::in_background`. Its result arrives in a closure on the UI thread, which has to expect that the user went on meanwhile: characters can be gone, collections renamed and dialogs closed. While a dialog is open, such a result must not change what is selected.
 
-After a failed start (`ArchiveState::Failed`) the gallery is empty while the file on disk is not. `Gallery::save` refuses to write until the archive is open.
+After a failed start (`ArchiveState::Failed`) the gallery is empty while the file on disk is not. `Gallery::save` refuses to write until the archive is open. A settings file that another program holds is read again every second (`Gallery::poll_settings`), and nothing is saved over it before.
+
+When Windows shuts down it ends the program right after the hook `on_quit` in `main.rs`, so that hook waits for the last save. Otherwise the window closes at once, and `on_quit_cleanup` waits behind the scenes.
 
 ## The program (`src/`)
 
@@ -61,7 +63,7 @@ Element keys such as `card-<id>` identify elements for animations, focus and the
 ## The archive (`crates/archive`)
 
 ```text
-%APPDATA%\CK3 Character Gallery\character_gallery_data\
+%APPDATA%\ck3-character-gallery\character_gallery_data\
   galleries.json             all collections and characters
   galleries.json.corrupt-*   a copy from before damaged entries were left out
   images\<character id>\     PNG, JPG, BMP, GIF, WebP, MP4 and WebM portraits
@@ -70,19 +72,20 @@ Element keys such as `card-<id>` identify elements for animations, focus and the
   live-layout-cache.json     what Live Game Link learned about a build of CK3
 ```
 
+- The folder is the one of versions 3 and 4. Electron named it after the package, not after the product.
 - The format is the one of version 4, so both can open an archive. Unknown fields are kept.
 - `store.rs` replaces files through a temporary one. It leaves out only what is damaged, after copying the original.
 - `old_profile.rs` reads favorites and settings once from the browser profile of version 4.
 
 ## Taking portraits (`crates/capture`)
 
-- `grabber.rs` asks the game itself for its picture (`PrintWindow`), so neither the pointer nor windows in front of it are part of it.
+- `grabber.rs` asks the game itself for its picture (`PrintWindow`), so neither the pointer nor windows in front of it are part of it. Windows sometimes delivers a black one instead, which is taken again.
 - `recorder.rs` takes 30 pictures a second, for at most 25 seconds. `loops.rs` compares them with the beginning until one fits. Without a match, the end fades into the beginning.
 - `encoder.rs` uses the H.264 encoder of Windows, `mp4.rs` writes the file. The colors are BT.709.
 - `monitor.rs` tells when CK3 comes to the front, moves or goes.
 - `cursor.rs` keeps the pointer from scrolling the game's map while it is on the dock at the edge of the screen.
 
-Version 3 and 4 recorded WebM. Windows reads the colors of those files by the wrong rules, which `src/ui/portrait.rs` corrects with a small shader.
+Version 3 and 4 recorded WebM. Windows reads the colors of those files by the wrong rules, which `src/ui/portrait.rs` corrects with a small shader. They also remembered the portrait frame in a picture of the whole window, which `frame_of_version_4` in `src/live.rs` converts.
 
 ## Live Game Link (`crates/live-link`)
 
@@ -95,6 +98,8 @@ Version 3 and 4 recorded WebM. Windows reads the colors of those files by the wr
 
 `apply` writes only if the character still has the DNA that was read before. It reads the result back, and restores the old DNA if that does not match. Anything unexpected ends the request without writing.
 
+The dock allows one action at a time (`LinkWork` in `dock/link.rs`): a second Apply would take the DNA of the first one for the original. It stops waiting after 90 seconds, and `LiveLink::restart` goes on with a new thread. Turning the link off ends everything but a write that has begun, and the dock says how that ended.
+
 ## The dock
 
 - `Monitor` reports the game in front, `Gallery::game_changed` moves the windows over it.
@@ -103,7 +108,7 @@ Version 3 and 4 recorded WebM. Windows reads the colors of those files by the wr
 - The dock's window reaches above the edge of the screen (`LIFT` in `dock/window.rs`), because a pointer that is thrown against the edge aims beyond it.
 - The view reports where it is drawn (`report_outline`). `update_guard` passes that on to the pointer guard.
 - The dock looks at the clipboard every 400 ms, and only while its bar is visible.
-- A command that waits for something is refused while another one runs (`Dock::busy`).
+- A command that waits for something is refused while another one runs (`Dock::is_busy`).
 
 ## Tests and releases
 

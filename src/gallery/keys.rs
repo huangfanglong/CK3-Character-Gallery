@@ -2,7 +2,7 @@
 
 use rune::{Key, KeyEvent, Tx};
 
-use super::{Dialog, Focus, Gallery, Popup};
+use super::{Dialog, Focus, Gallery};
 
 /// Hears every key before anything that has the focus. True when the key is used up.
 pub fn on_key(s: &mut Gallery, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -35,6 +35,12 @@ pub fn on_key(s: &mut Gallery, event: &KeyEvent, tx: &mut Tx) -> bool {
             Some(Dialog::Notes { .. }) => s.save_notes(tx),
             _ => s.save_now(tx),
         },
+        /* The editor does this itself while it has the keyboard. */
+        Key::Command(key @ ('z' | 'y'))
+            if !typing && matches!(s.dialog, Some(Dialog::Dna { .. })) =>
+        {
+            s.undo_dna(*key == 'y' || event.mods.shift, tx);
+        }
         Key::Command('d') if !typing && !dialog => s.duplicate_character(tx),
         Key::Command('e') if !dialog => s.choose_export(tx),
         Key::Left | Key::Right if !typing && !dialog && !comparing && s.selected.is_some() => {
@@ -59,15 +65,18 @@ fn escape(s: &mut Gallery, tx: &mut Tx) -> bool {
     {
         *choosing = false;
         tx.return_focus("transfer-target", false);
+    } else if let Some(Dialog::Capture(window)) = &mut s.dialog
+        && window.choosing_hotkey
+    {
+        window.choosing_hotkey = false;
+        tx.return_focus("capture-hotkey", false);
     } else if s.dialog.is_some() {
         s.close_dialog(tx);
     } else if s.rename.is_some() {
         s.cancel_rename();
         tx.blur();
-    } else if let Some(popup) = s.popup.take() {
-        if popup == Popup::Sort {
-            tx.return_focus("sort-button", false);
-        }
+    } else if s.popup.is_some() {
+        s.popup = None;
     } else if s.reorder.is_some() {
         return false;
     } else if s.picked.is_some() {

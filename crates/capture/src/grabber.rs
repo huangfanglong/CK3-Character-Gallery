@@ -1,5 +1,7 @@
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::thread;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -21,6 +23,12 @@ use crate::win::{PhysicalPixels, Placement};
 const GAME_TITLE: &str = "crusader kings iii";
 
 const GONE: &str = "The CK3 capture window is no longer available.";
+pub(crate) const CHANGED: &str = "CK3 capture resolution changed.";
+pub(crate) const NO_PICTURE: &str = "The detected CK3 window cannot be captured. Use windowed or borderless mode and keep it visible.";
+
+/// How often a black picture is taken again, and the pause before that.
+const RETRIES: usize = 4;
+const RETRY_PAUSE: Duration = Duration::from_millis(5);
 
 /// An open window that may be the game.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +85,8 @@ pub struct Grabber {
     client: Size,
     drawn: Option<Canvas>,
     scaled: Option<Canvas>,
+    /// The last picture was black, also after all the retries.
+    stays_black: bool,
 }
 
 impl Grabber {
@@ -85,7 +95,7 @@ impl Grabber {
         let place = Placement::of(hwnd).ok_or(GONE)?;
         let (window, client) = sizes(&place);
         if client.width == 0 || client.height == 0 {
-            return Err("The detected CK3 window cannot be captured. Use windowed or borderless mode and keep it visible.".into());
+            return Err(NO_PICTURE.into());
         }
         Ok(Grabber {
             hwnd,
@@ -93,6 +103,7 @@ impl Grabber {
             client,
             drawn: None,
             scaled: None,
+            stays_black: false,
         })
     }
 
@@ -113,12 +124,19 @@ impl Grabber {
         if sizes(&place) == (self.window, self.client) {
             Ok(place)
         } else {
-            Err("CK3 capture resolution changed.".into())
+            Err(CHANGED.into())
         }
     }
 
     /// Takes a picture of the frame, or of everything, and scales it to the given size.
     pub fn grab(&mut self, crop: Option<Crop>, width: u32, height: u32) -> Result<Frame, String> {
+        let mut stays_black = self.stays_black;
+        let frame = take_until_visible(&mut stays_black, || self.take(crop, width, height))?;
+        self.stays_black = stays_black;
+        Ok(frame)
+    }
+
+    fn take(&mut self, crop: Option<Crop>, width: u32, height: u32) -> Result<Frame, String> {
         let _pixels = PhysicalPixels::enter();
         let Placement { window, client } = self.place()?;
         let part = match crop {
@@ -172,6 +190,29 @@ impl Grabber {
             pixels: scaled.pixels(),
         })
     }
+}
+
+/// Now and then Windows has nothing of the game yet and draws it black without an error, above all
+/// soon after its window was opened. The next picture is usually right. If the game really is
+/// black, only the first of its pictures takes longer.
+fn take_until_visible(
+    stays_black: &mut bool,
+    mut take: impl FnMut() -> Result<Frame, String>,
+) -> Result<Frame, String> {
+    let is_black = |frame: &Frame| {
+        let (pixels, _) = frame.pixels.as_chunks::<4>();
+        pixels.iter().all(|pixel| pixel[..3] == [0; 3])
+    };
+    let mut frame = take()?;
+    for _ in 0..RETRIES {
+        if *stays_black || !is_black(&frame) {
+            break;
+        }
+        thread::sleep(RETRY_PAUSE);
+        frame = take()?;
+    }
+    *stays_black = is_black(&frame);
+    Ok(frame)
 }
 
 fn sizes(place: &Placement) -> (Size, Size) {
@@ -314,6 +355,40 @@ mod tests {
 
     fn portrait(grabber: &mut Grabber, x: i32, y: i32, size: i32) -> Result<Frame, String> {
         grabber.grab(Some(Crop { x, y, size }), 450, 450)
+    }
+
+    /// Takes pictures of these brightnesses until one is good enough. Returns it, and how many
+    /// were taken.
+    fn take(stays_black: &mut bool, levels: &[u8]) -> (u8, usize) {
+        let mut taken = 0;
+        let frame = take_until_visible(stays_black, || {
+            let level = levels[taken];
+            taken += 1;
+            Ok(Frame {
+                width: 2,
+                height: 1,
+                pixels: vec![0, 0, 0, 255, 0, 0, level, 255],
+            })
+        });
+        (frame.unwrap().pixels[6], taken)
+    }
+
+    #[test]
+    fn a_black_picture_is_taken_again() {
+        let mut stays_black = false;
+        assert_eq!(take(&mut stays_black, &[7]), (7, 1));
+        assert_eq!(take(&mut stays_black, &[0, 0, 9]), (9, 3));
+        assert!(!stays_black);
+        assert_eq!(take(&mut stays_black, &[0; 5]), (0, 5));
+        assert_eq!(
+            take(&mut stays_black, &[0]),
+            (0, 1),
+            "the game really is black"
+        );
+        assert_eq!(take(&mut stays_black, &[3]), (3, 1));
+        assert_eq!(take(&mut stays_black, &[0, 4]), (4, 2));
+        let gone = take_until_visible(&mut stays_black, || Err(GONE.into()));
+        assert_eq!(gone.unwrap_err(), GONE);
     }
 
     #[test]

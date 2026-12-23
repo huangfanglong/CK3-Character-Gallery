@@ -446,16 +446,197 @@ fn turning_the_link_off_keeps_a_draft() {
     assert!(matches!(panel(&test), Panel::Draft { .. }));
 }
 
+/// Copies DNA and starts to apply it. Returns what its answer belongs to.
+fn start_apply(test: &mut Test) -> u64 {
+    test.rt.update(|s, tx| s.dock_command(Command::Apply, tx));
+    test.clipboard(&ClipboardContent::new(dna()));
+    assert!(test.s().dock.shown.busy);
+    test.s().dock.link_session
+}
+
+fn aella() -> live_link::Target {
+    live_link::Target {
+        id: 1,
+        name: "Aella".into(),
+    }
+}
+
+fn applied() -> live_link::Applied {
+    live_link::Applied {
+        target: aella(),
+        undo_until: archive::now() + 18_000,
+    }
+}
+
 #[test]
-fn a_setting_that_cannot_be_saved_does_not_change() {
-    use std::os::windows::fs::OpenOptionsExt;
+fn a_second_click_on_apply_does_nothing() {
     let mut test = playing();
-    let file = test.s().data_dir.join("ui-settings.json");
-    let holder = std::fs::OpenOptions::new()
+    test.rt.update(|s, tx| s.toggle_live_link(tx));
+    test.rt.update(|s, tx| {
+        s.dock_command(Command::Apply, tx);
+        s.dock_command(Command::Apply, tx);
+        s.close_draft(tx);
+        s.dock_command(Command::Apply, tx);
+    });
+    test.frames();
+    assert_eq!(test.rt.take_clipboard_read_requests().len(), 1);
+
+    /* The next one can follow as soon as the first one is finished. */
+    let session = test.s().dock.link_session;
+    test.rt
+        .update(move |s, _| s.dna_applied(session, Ok(applied())));
+    test.rt.update(|s, tx| s.dock_command(Command::Apply, tx));
+    test.frames();
+    assert_eq!(test.rt.take_clipboard_read_requests().len(), 1);
+}
+
+#[test]
+fn turning_the_link_off_during_a_write_says_how_that_ended() {
+    for turned_on_again in [false, true] {
+        let mut test = playing();
+        test.rt.update(|s, tx| s.toggle_live_link(tx));
+        let turn_off = move |test: &mut Test| {
+            test.rt.update(move |s, tx| {
+                s.toggle_live_link(tx);
+                if turned_on_again {
+                    s.toggle_live_link(tx);
+                }
+            });
+        };
+        let session = start_apply(&mut test);
+        turn_off(&mut test);
+        assert!(test.s().dock.shown.busy, "the write goes on");
+        test.rt
+            .update(move |s, _| s.dna_applied(session, Ok(applied())));
+        fails(&mut test, "turned off while it changed Aella");
+        assert_eq!(test.s().dock.applied, None, "the link has forgotten it");
+        send(&mut test, Command::Close);
+
+        test.rt.update(move |s, tx| {
+            if !turned_on_again {
+                s.toggle_live_link(tx);
+            }
+            s.dock.applied = Some(Applied {
+                id: 1,
+                name: "Aella".into(),
+                undo_until: archive::now() + 18_000,
+            });
+            s.dock_command(Command::UndoApply, tx);
+        });
+        turn_off(&mut test);
+        test.rt
+            .update(move |s, _| s.dna_restored(session, Ok(aella())));
+        fails(&mut test, "turned off while it restored Aella");
+    }
+}
+
+#[test]
+fn nothing_is_written_after_the_link_was_turned_off() {
+    let mut test = playing();
+    test.rt.update(|s, tx| {
+        s.toggle_live_link(tx);
+        s.dock_command(Command::Apply, tx);
+        s.toggle_live_link(tx);
+        s.toggle_live_link(tx);
+    });
+    test.clipboard(&ClipboardContent::new(dna()));
+    fails(&mut test, "Live Game Link was turned off.");
+    assert!(!test.s().dock.shown.busy);
+}
+
+#[test]
+fn the_dock_gives_up_on_a_game_that_does_not_answer() {
+    let mut test = playing();
+    test.rt.update(|s, tx| s.toggle_live_link(tx));
+    let session = start_apply(&mut test);
+    test.rt.frame(80.0);
+    assert!(test.s().dock.shown.busy);
+    test.rt.frame(11.0);
+    fails(&mut test, "the final DNA state is unconfirmed");
+    assert!(!test.s().dock.shown.busy);
+    test.rt
+        .update(move |s, _| s.dna_applied(session, Ok(applied())));
+    assert_eq!(test.s().dock.applied, None, "that is too late");
+
+    send(&mut test, Command::RetryLink);
+    assert_eq!(test.rt.take_clipboard_read_requests().len(), 1);
+}
+
+#[test]
+fn a_new_character_names_the_collection_it_went_to() {
+    let mut test = playing();
+    draft(&mut test, "Ragnhild", false);
+    succeeds(&mut test);
+    assert_eq!(test.s().dock.shown.collection, "Court");
+    test.click("collection-Wessex");
+    assert_eq!(test.s().dock.shown.collection, "Court");
+    send(&mut test, Command::Close);
+    assert_eq!(test.s().dock.shown.collection, "Wessex");
+}
+
+/// Opens a file the way a program does that lets nobody else use it.
+fn held(file: std::path::PathBuf) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let options = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
-        .open(file)
-        .unwrap();
+        .open(file);
+    options.unwrap()
+}
+
+#[test]
+fn settings_that_were_in_use_at_the_start_are_taken_over_later() {
+    let mut holders = Vec::new();
+    let mut test = Test::unopened(|data_dir| {
+        archive::save(data_dir, &court()).unwrap();
+        let dock = DockPreferences {
+            enabled: false,
+            live_link: LinkChoice::On,
+            ..Default::default()
+        };
+        dock.save(data_dir).unwrap();
+        let gallery = archive::Settings {
+            favorites: vec!["m".into()],
+            ..Default::default()
+        };
+        gallery.save(data_dir).unwrap();
+        for name in ["ui-settings.json", "gallery-settings.json"] {
+            holders.push(held(data_dir.join(name)));
+        }
+    })
+    .opened();
+    assert!(test.s().dock.is_enabled() && !test.s().dock.link_enabled());
+    assert!(!test.s().is_favorite("m"));
+    assert!(
+        test.s().dialog.is_none(),
+        "nobody knows yet what was answered"
+    );
+    drop(holders);
+    test.until("the dock has its settings", |s| !s.dock.is_enabled());
+    test.until("the gallery has its settings", |s| s.is_favorite("m"));
+    assert!(test.s().dock.link_enabled());
+}
+
+#[test]
+fn the_question_about_the_link_is_asked_as_soon_as_the_settings_can_be_read() {
+    let mut holder = None;
+    let mut test = Test::unopened(|data_dir| {
+        archive::save(data_dir, &court()).unwrap();
+        DockPreferences::default().save(data_dir).unwrap();
+        holder = Some(held(data_dir.join("ui-settings.json")));
+    })
+    .opened();
+    assert!(test.s().dialog.is_none());
+    drop(holder);
+    test.until("the question is asked", |s| {
+        matches!(s.dialog, Some(Dialog::LiveLinkConsent))
+    });
+}
+
+#[test]
+fn a_setting_that_cannot_be_saved_does_not_change() {
+    let mut test = playing();
+    let holder = held(test.s().data_dir.join("ui-settings.json"));
     send(&mut test, Command::Disable);
     assert!(test.s().toast.is_some());
     assert!(test.s().dock.is_enabled());

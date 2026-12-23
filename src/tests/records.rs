@@ -371,6 +371,27 @@ fn a_duplicate_gets_a_new_id_and_is_opened() {
     assert_eq!(test.saved()[0].characters.len(), 4);
 }
 
+/// Copying the portraits takes a moment, and the user goes on.
+#[test]
+fn a_duplicate_finds_its_place_after_a_rename() {
+    let mut test = Test::open(&court());
+    test.rt.update(|s, tx| {
+        s.select(Some("a".into()), tx);
+        s.duplicate_character(tx);
+        s.rename_collection("Court", "Hof", tx).unwrap();
+    });
+    test.says("Character record duplicated in Hof.");
+    assert_eq!(test.saved()[0].characters.len(), 4);
+
+    test.rt.update(|s, tx| {
+        s.duplicate_collection(tx);
+        s.rename_collection("Hof", "Court", tx).unwrap();
+    });
+    test.until("the copy is there", |s| s.collections.len() == 3);
+    let names: Vec<&str> = test.s().collections.iter().map(|c| &*c.name).collect();
+    assert_eq!(names, ["Court", "Hof Copy", "Wessex"]);
+}
+
 #[test]
 fn text_fields_keep_their_own_keys() {
     let mut test = Test::open(&court());

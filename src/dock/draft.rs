@@ -108,7 +108,7 @@ impl Gallery {
         }
         let (id, name, dna) = (draft.id, draft.name.clone(), draft.dna.clone());
         let collection = draft.collection.clone();
-        self.dock.busy = true;
+        self.dock.saving = true;
         self.add_character(
             &name,
             &dna,
@@ -124,7 +124,7 @@ impl Gallery {
                 let Some(draft) = s.dock.draft.as_mut().filter(|draft| draft.id == id) else {
                     return;
                 };
-                s.dock.busy = false;
+                s.dock.saving = false;
                 let Some(character) = character else {
                     let error = "The new character could not be saved. No record was added.";
                     return s.dock_error(error);
@@ -167,7 +167,7 @@ impl Gallery {
     }
 
     pub(super) fn dock_success(&mut self, message: &str) {
-        self.dock.busy = false;
+        self.dock.saving = false;
         self.dock.panel = Panel::Success {
             message: message.into(),
             undo_until: now() + UNDO_MS,
@@ -225,7 +225,7 @@ impl Gallery {
         }
         self.dock.panel = Panel::Compact;
         self.dock.draft = None;
-        self.dock.busy = false;
+        self.dock.saving = false;
     }
 
     /// Closes the panel and removes the character, if it was saved already.
@@ -234,7 +234,7 @@ impl Gallery {
             .dock
             .draft
             .as_mut()
-            .filter(|d| d.saved.is_none() && self.dock.busy)
+            .filter(|d| d.saved.is_none() && self.dock.saving)
         {
             draft.discarded = true;
             self.dock.panel = Panel::Compact;
@@ -267,12 +267,12 @@ impl Gallery {
         let (id, Some((character, modified))) = (draft.id, draft.saved.clone()) else {
             return;
         };
-        self.dock.busy = true;
+        self.dock.saving = true;
         self.remove_new_character(&character, modified, tx, move |s, result, tx| {
             if s.dock.draft.as_ref().is_none_or(|draft| draft.id != id) {
                 return;
             }
-            s.dock.busy = false;
+            s.dock.saving = false;
             match result {
                 Ok(()) => s.close_draft(tx),
                 Err(error) => s.dock_error(error),

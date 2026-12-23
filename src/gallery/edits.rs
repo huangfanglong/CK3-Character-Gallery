@@ -1,5 +1,6 @@
 //! Changes to collections and characters. Each one shows at once and is saved. If that fails it
-//! is taken back, except for what was typed: that stays, and the next save contains it.
+//! is taken back, except for what the user entered about a character, such as names, notes, DNA
+//! and colors: that stays, and the next save contains it.
 
 use archive::{Character, Collection, MAX_PORTRAITS, SortMode, note_tags, now};
 use rune::{TextEdit, Tx};
@@ -223,7 +224,7 @@ impl Gallery {
         if self.open == old {
             self.open = new.to_owned();
         }
-        self.dock_collection_renamed(old, new);
+        self.dock_collection_renamed(old, new, tx);
         let (old, new) = (old.to_owned(), new.to_owned());
         self.save(tx, move |s, saved, tx| {
             if saved {
@@ -238,7 +239,7 @@ impl Gallery {
             if s.open == new {
                 s.open = old.clone();
             }
-            s.dock_collection_renamed(&new, &old);
+            s.dock_collection_renamed(&new, &old, tx);
         });
         Ok(())
     }
@@ -686,12 +687,13 @@ impl Gallery {
                 Err(error) => return s.inform(error, tx),
             };
             let (id, images) = (duplicate.id.clone(), duplicate.images.clone());
-            let Some(collection) = s.collections.iter_mut().find(|c| c.name == owner) else {
+            let Some(index) = s.home_of(Some(&original), &owner) else {
                 s.delete_unused(images, |_, _, _| {});
                 let error = "The source collection no longer exists. The duplicated portrait files were removed.";
                 return s.inform(error, tx);
             };
-            collection.characters.push(duplicate);
+            let owner = s.collections[index].name.clone();
+            s.collections[index].characters.push(duplicate);
             if !s.all && s.dialog.is_none() && s.selected.as_ref() == Some(&original) {
                 s.select(Some(id.clone()), tx);
             }
@@ -719,6 +721,7 @@ impl Gallery {
         };
         let name = self.free_collection_name(&format!("{} Copy", source.name));
         let (original, data_dir) = (source.name.clone(), self.data_dir.clone());
+        let first = source.characters.first().map(|c| c.id.clone());
         let copy = move || archive::duplicate_collection(&data_dir, &source, &name);
         self.in_background(copy, move |s, result, tx| {
             let mut duplicate = match result {
@@ -733,8 +736,9 @@ impl Gallery {
                 .iter()
                 .flat_map(|c| c.images.clone())
                 .collect();
-            let after = s.collections.iter().position(|c| c.name == original);
-            let index = after.map_or(s.collections.len(), |index| index + 1);
+            let source = s.home_of(first.as_deref(), &original);
+            let original = source.map_or(original, |index| s.collections[index].name.clone());
+            let index = source.map_or(s.collections.len(), |index| index + 1);
             s.collections.insert(index, duplicate);
             if s.dialog.is_none() {
                 s.show_collection(&name, tx);
@@ -750,6 +754,15 @@ impl Gallery {
                 s.delete_unused(images, |_, _, _| {});
             });
         });
+    }
+
+    /// The collection of this character, or else the one with this name. Names can change while
+    /// something runs in the background.
+    fn home_of(&self, id: Option<&str>, name: &str) -> Option<usize> {
+        let place = id.and_then(|id| self.find(id));
+        place
+            .map(|place| place.collection)
+            .or_else(|| self.collections.iter().position(|c| c.name == name))
     }
 
     pub fn has_room_for_portrait(&self, id: &str) -> bool {

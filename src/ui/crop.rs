@@ -4,9 +4,9 @@ use rune::{Align, El, Phase as DragPhase, SurfaceFit, col, el, row, text};
 
 use super::dialogs::{corner_close, intro};
 use super::icons::CHECK;
-use super::sheet;
 use super::theme::*;
 use super::widgets::{outline_button, primary_button_with};
+use super::{Metrics, tall_sheet};
 use crate::gallery::{CropSession, Dialog, Gallery, STAGE};
 
 fn change(s: &mut Gallery, change: impl FnOnce(&mut CropSession)) {
@@ -26,7 +26,7 @@ pub fn thirds(width: f32, height: f32, color: rune::Color) -> Vec<El> {
     ]
 }
 
-pub fn view(session: &CropSession) -> El {
+pub fn view(session: &CropSession, metrics: &Metrics) -> El {
     let (width, height) = session.shown_size();
     let picture = el()
         .key("crop-picture")
@@ -105,22 +105,19 @@ pub fn view(session: &CropSession) -> El {
         }))
         .child(save);
     let copy = "Drag the image to position it inside the square. Use the slider or mouse wheel to zoom before adding it to the selected character.";
-    sheet(620.0, 24.0)
-        .child(corner_close())
-        .child(intro(
-            "ADJUST IMAGE POSITION",
-            "Compose the portrait",
-            Some(copy.into()),
-        ))
-        .child(
-            col()
-                .w_full()
-                .mt(23.0)
-                .items_center()
-                .child(stage)
-                .child(controls)
-                .child(foot),
-        )
+    let title = intro(
+        "ADJUST IMAGE POSITION",
+        "Compose the portrait",
+        Some(copy.into()),
+    );
+    let work = col()
+        .w_full()
+        .mt(23.0)
+        .items_center()
+        .child(stage)
+        .child(controls)
+        .child(foot);
+    tall_sheet(620.0, 24.0, metrics, [corner_close(), title, work])
 }
 
 fn slider(zoom: f32) -> El {
@@ -132,10 +129,13 @@ fn slider(zoom: f32) -> El {
             session.zoom_to(((1.0 + at.clamp(0.0, 1.0) * 2.0) * 100.0).round() / 100.0);
         });
     };
+    /* It has the keyboard first, or Enter would press the cross and discard everything. */
     el().key("crop-zoom")
         .role("slider")
         .label("Zoom")
+        .range_value(f64::from(zoom * 100.0), 100.0, 300.0)
         .focusable(true)
+        .autofocus()
         .size(WIDTH, 20.0)
         .on_drag(move |s: &mut Gallery, drag, tx| {
             if drag.phase != DragPhase::Up {

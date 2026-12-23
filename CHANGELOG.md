@@ -15,13 +15,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - When a recording reaches the 25-second limit, the best match found so far is used for a smooth loop.
 
 ### Added
-- The licenses of the libraries and fonts in the app, under **Help -> Licenses**.
+- The licenses of the app and of the libraries and fonts in it, under **Help -> Licenses**.
+- The menus in the title bar can be used with the arrow keys.
 
 ### Fixed
 - Live Game Link now finds mods whose folder is given relative to CK3's folder in Documents.
 - The capture window no longer closes when CK3 changes its size while you frame a portrait.
 - A change that could not be saved no longer takes later changes or portraits with it.
 - An editor you are typing in no longer closes when an import or a duplicate is finished.
+- Your last change is no longer lost when Windows shuts down right after it.
+- Portraits taken from CK3 no longer contain a black picture when Windows delivers one for a moment.
+- Turning Live Game Link off while it writes DNA now says how that ended.
+- The README names the folder of your archive correctly.
 
 ### Removed
 - Removed running the source code on macOS and Linux for now.

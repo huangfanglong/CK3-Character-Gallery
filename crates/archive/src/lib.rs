@@ -22,7 +22,7 @@ pub use animation::{GifInfo, crop_gif, inspect_gif, read_gif};
 pub use crop::{Crop, PORTRAIT_SIZE, crop_still};
 pub use dna::{homogenize_dna, is_valid_dna};
 pub use model::{Character, Collection, SortMode, new_id, parse_color};
-pub use portraits::{delete_image, resolve_image, save_loop, save_portrait};
+pub use portraits::{copy_portrait, delete_image, resolve_image, save_loop, save_portrait};
 pub use rules::{
     MAX_NAME_LENGTH, MAX_PORTRAITS, automatic_character_name, note_tag_ranges, note_tags, shorten,
     text_length, unique_collection_name,

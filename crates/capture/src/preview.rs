@@ -1,11 +1,15 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::frame::Frame;
 use crate::geometry::Size;
-use crate::grabber::{Grabber, is_minimized};
+use crate::grabber::{CHANGED, Grabber, NO_PICTURE, is_minimized};
 use crate::pace::{Pace, SystemClock};
+
+/// How long a window may be empty without being minimized. That happens while it is restored.
+const GRACE: Duration = Duration::from_secs(1);
 
 /// One picture of a preview.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,15 +39,19 @@ impl Preview {
         thread::spawn(move || {
             let mut grabber = None;
             let mut pace = Pace::start(SystemClock::start());
+            let mut last_picture = Instant::now();
             loop {
                 let shown = show(&mut grabber, hwnd, max_width, max_height);
                 if is_stopped.load(Ordering::Relaxed) {
                     return;
                 }
+                if shown.is_ok() || is_minimized(hwnd) {
+                    last_picture = Instant::now();
+                }
                 match shown {
-                    Ok(Some(shown)) => on_frame(Ok(shown)),
-                    Ok(None) => {}
-                    Err(message) => return on_frame(Err(message)),
+                    Ok(shown) => on_frame(Ok(shown)),
+                    Err(problem) if is_temporary(&problem, last_picture.elapsed()) => {}
+                    Err(problem) => return on_frame(Err(problem)),
                 }
                 pace.wait();
             }
@@ -59,33 +67,32 @@ impl Drop for Preview {
     }
 }
 
-/// Takes the next picture, unless the window has none at the moment.
+/// Takes the next picture.
 fn show(
     grabber: &mut Option<Grabber>,
     hwnd: isize,
     max_width: u32,
     max_height: u32,
-) -> Result<Option<Shown>, String> {
+) -> Result<Shown, String> {
     if grabber.as_ref().is_some_and(Grabber::is_outdated) {
         *grabber = None;
     }
-    let shown = match grabber {
-        Some(grabber) => Ok(grabber),
-        None => Grabber::open(hwnd).map(|opened| grabber.insert(opened)),
-    }
-    .and_then(|grabber| {
-        let size = grabber.size();
-        let Size { width, height } = scaled_down(size, max_width, max_height);
-        Ok(Shown {
-            frame: grabber.grab(None, width, height)?,
-            size,
-        })
-    });
-    let is_changing = is_minimized(hwnd) || grabber.as_ref().is_some_and(Grabber::is_outdated);
-    match shown {
-        Err(_) if is_changing => Ok(None),
-        shown => shown.map(Some),
-    }
+    let grabber = match grabber {
+        Some(grabber) => grabber,
+        None => grabber.insert(Grabber::open(hwnd)?),
+    };
+    let size = grabber.size();
+    let Size { width, height } = scaled_down(size, max_width, max_height);
+    Ok(Shown {
+        frame: grabber.grab(None, width, height)?,
+        size,
+    })
+}
+
+/// Whether the window is only being resized, minimized or restored, so that the next picture can
+/// work. `quiet` is the time since it had one or was minimized.
+fn is_temporary(problem: &str, quiet: Duration) -> bool {
+    problem == CHANGED || problem == NO_PICTURE && quiet < GRACE
 }
 
 /// The largest size with the same proportions that fits, but never more than the original.
@@ -188,6 +195,15 @@ mod tests {
             Err(mpsc::RecvError),
             "the error is the last delivery"
         );
+    }
+
+    /// While a window is restored it is no longer minimized, but has no size yet either.
+    #[test]
+    fn a_window_without_a_picture_gets_a_moment() {
+        let (moment, long) = (Duration::from_millis(100), Duration::from_secs(2));
+        assert!(is_temporary(NO_PICTURE, moment) && !is_temporary(NO_PICTURE, long));
+        assert!(is_temporary(CHANGED, moment) && is_temporary(CHANGED, long));
+        assert!(!is_temporary("Windows could not render it.", moment));
     }
 
     #[test]

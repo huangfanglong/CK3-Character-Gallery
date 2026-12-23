@@ -30,14 +30,23 @@ use ui::theme::{FAMILIES, FONT};
 
 const TITLE: &str = "The Bloodline Index";
 const SIZE: (f32, f32) = (1540.0, 960.0);
+const MIN_SIZE: (f32, f32) = (1080.0, 700.0);
 
 /// How long closing may take. An archive with many characters on a slow disk needs a moment.
 const CLOSING_LIMIT: Duration = Duration::from_secs(20);
 
+const FOLDER: &str = "character_gallery_data";
+
+/// The archive in the user's `%APPDATA%`. Electron named this folder after the package, not after
+/// the product, and versions 3 and 4 have kept everything in it.
+#[cfg_attr(debug_assertions, allow(dead_code))]
+fn users_archive(roaming: PathBuf) -> PathBuf {
+    roaming.join("ck3-character-gallery").join(FOLDER)
+}
+
 /// Where the archive is. Development builds keep one of their own in the project folder, and
 /// tests choose another place.
 fn data_dir() -> PathBuf {
-    const FOLDER: &str = "character_gallery_data";
     #[cfg(debug_assertions)]
     {
         if let Some(folder) = std::env::var_os("CK3_GALLERY_TEST_DATA_DIRECTORY") {
@@ -50,10 +59,8 @@ fn data_dir() -> PathBuf {
     }
     #[cfg(not(debug_assertions))]
     {
-        let roaming = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        roaming.join("CK3 Character Gallery").join(FOLDER)
+        let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+        users_archive(roaming.unwrap_or_default())
     }
 }
 
@@ -62,7 +69,7 @@ fn app(data_dir: PathBuf, size: (f32, f32)) -> App<Gallery> {
     let spec = AppSpec::<Gallery> {
         fonts: &[FONT],
         families: FAMILIES,
-        min_size: Some((1080.0, 700.0)),
+        min_size: Some(MIN_SIZE),
         setup: Some(|s, waker| {
             s.portraits.set_waker(waker);
             s.open_archive();
@@ -75,14 +82,21 @@ fn app(data_dir: PathBuf, size: (f32, f32)) -> App<Gallery> {
         .titlebar(Titlebar::new(ui::TITLE_BAR))
         .centered()
         .on_key_capture(on_key)
-        .on_quit(|s, tx| s.commit_title(tx))
+        .on_quit(|s, tx| {
+            s.commit_title(tx);
+            /* When Windows shuts down it ends the program right after this, without the clean-up
+            below. The saver stays open, because the user can still cancel the shutdown. */
+            if rune::session_ending() {
+                s.saver.wait(CLOSING_LIMIT);
+            }
+        })
         .on_quit_cleanup(CLOSING_LIMIT, |s, cleanup, _| {
             /* The last save may still be on its way, and DNA that is being written to the game
             is finished first. */
-            s.dock.shut_down();
-            let saver = s.saver.clone();
+            let (link, saver) = (s.dock.shut_down(), s.saver.clone());
             std::thread::spawn(move || {
                 saver.finish(CLOSING_LIMIT);
+                drop(link);
                 cleanup.finish();
             });
         });

@@ -486,7 +486,7 @@ fn empty(s: &Gallery) -> El {
             .child(title("Your archive could not be opened"))
             .child(copy("Another program may be using it, or an entry may be damaged. Until it opens, nothing is saved, so your characters cannot be overwritten."))
             .child(copy(error).mt(9.0).mb(20.0))
-            .child(outline_button("try-again", "Try again", |s, _| s.open_archive()));
+            .child(outline_button("try-again", "Try again", |s, _| s.try_again()));
     }
     panel
         .child(title("No faces found"))

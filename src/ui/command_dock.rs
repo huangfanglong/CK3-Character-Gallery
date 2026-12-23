@@ -186,8 +186,8 @@ fn filter_button(s: &Gallery) -> El {
     } else {
         button
     };
-    pressable(button, "filter-button", "Filter", |s, _| {
-        s.open_popup(Popup::Filters)
+    pressable(button, "filter-button", "Filter", |s, tx| {
+        s.open_popup(Popup::Filters, "dna-All", tx);
     })
     .expanded(open)
     .child(icon(&SLIDERS, 14.0, color).group_color(lit))
@@ -212,10 +212,8 @@ fn sort_button(s: &Gallery, metrics: &Metrics) -> El {
             .min_w(if metrics.small { 118.0 } else { 142.0 }),
     );
     pressable(button, "sort-button", format!("Sort: {name}"), |s, tx| {
-        s.open_popup(Popup::Sort);
-        if s.popup.is_some() {
-            tx.focus(format!("sort-{}", mode_name(s.sort)), false);
-        }
+        let chosen = format!("sort-{}", mode_name(s.sort));
+        s.open_popup(Popup::Sort, &chosen, tx);
     })
     .expanded(open)
     .children(word)
@@ -382,8 +380,7 @@ pub fn sort_menu(s: &Gallery) -> El {
             .justify_between()
             .radius(9.0);
         pressable(row, format!("sort-{name}"), name, move |s, tx| {
-            s.set_sort(mode, tx);
-            tx.return_focus("sort-button", false);
+            s.set_sort(mode, tx)
         })
         .role("option")
         .checked(chosen)
@@ -400,6 +397,7 @@ pub fn sort_menu(s: &Gallery) -> El {
     popover(190.0, 16.0)
         .role("listbox")
         .focus_group()
+        .focus_return("sort-button")
         .label("Sort characters")
         .padding(7.0)
         .anchored("sort-button", Side::Top, Align::End, 12.0)
@@ -562,6 +560,8 @@ pub fn filters(s: &Gallery) -> El {
             s.close_popup()
         }));
     popover(330.0, 18.0)
+        .role("dialog")
+        .focus_return("filter-button")
         .label("Archive filters")
         .anchored("filter-button", Side::Top, Align::End, 12.0)
         .child(head)

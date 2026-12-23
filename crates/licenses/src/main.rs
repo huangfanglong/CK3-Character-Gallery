@@ -1,4 +1,4 @@
-//! Collects the licenses of everything the program contains, for Help → Licenses.
+//! Collects the licenses of the program and of everything it contains, for Help → Licenses.
 //!
 //! `cargo run -p licenses` writes them to `assets/LICENSES.txt`. With `-- --check` it only says
 //! whether that file is up to date. Both fail if something has a license that is not allowed.
@@ -26,8 +26,9 @@ const ALLOWED: [&str; 9] = [
     "Zlib",
 ];
 
+/// Comes after the program's own license.
 const INTRODUCTION: &str = "\
-CK3 Character Gallery contains the following software and fonts.
+The program contains the following software and fonts.
 Their authors share them under the licenses below.
 ";
 
@@ -108,7 +109,8 @@ fn collect(project: &Path) -> Result<String, String> {
         .map(|(text, names)| (names.into_iter().collect(), text))
         .collect();
     parts.sort();
-    let mut result = INTRODUCTION.to_owned();
+    let own = read(&project.join("LICENSE"))?;
+    let mut result = format!("CK3 Character Gallery\n\n{own}\n\n\n{INTRODUCTION}");
     for (names, text) in parts {
         let line = "=".repeat(80);
         result += &format!("\n{line}\n{}\n{line}\n\n{text}\n", names.join("\n"));

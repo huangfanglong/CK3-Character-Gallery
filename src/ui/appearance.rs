@@ -1,13 +1,13 @@
 //! Choosing the colors of a character's name and title.
 
-use rune::{Color, El, Phase as DragPhase, col, el, row, text, text_input};
+use rune::{Color, El, Key, KeyEvent, Phase as DragPhase, col, el, row, text, text_input};
 
 use super::card::color;
 use super::dialogs::{corner_close, intro};
 use super::icons::CHECK;
-use super::sheet;
 use super::theme::*;
 use super::widgets::{outline_button, pressable, primary_button_with};
+use super::{Metrics, tall_sheet};
 use crate::gallery::{Appearance, ColorField, Dialog, Gallery, PRESETS, from_hsv};
 
 fn change(s: &mut Gallery, change: impl FnOnce(&mut Appearance)) {
@@ -16,7 +16,7 @@ fn change(s: &mut Gallery, change: impl FnOnce(&mut Appearance)) {
     }
 }
 
-pub fn view(s: &Gallery, edited: &Appearance) -> El {
+pub fn view(s: &Gallery, edited: &Appearance, metrics: &Metrics) -> El {
     let Some(character) = s.character(&edited.character) else {
         return el();
     };
@@ -54,39 +54,34 @@ pub fn view(s: &Gallery, edited: &Appearance) -> El {
                 .wrap(),
         )
         .child(title);
-    sheet(660.0, 28.0)
-        .child(corner_close())
-        .child(intro(
-            "RECORD APPEARANCE",
-            &format!("Customize {}", character.name),
-            None,
-        ))
-        .child(preview)
-        .child(
-            col()
-                .w_full()
-                .mt(22.0)
-                .children(ColorField::ALL.map(|f| field(edited, f))),
-        )
-        .child(
-            row()
-                .w_full()
-                .mt(9.0)
-                .gap(8.0)
-                .child(outline_button("reset-appearance", "Reset all", |s, _| {
-                    change(s, Appearance::reset);
-                }))
-                .child(el().grow(1.0))
-                .child(outline_button("dialog-cancel", "Cancel", |s, tx| {
-                    s.close_dialog(tx)
-                }))
-                .child(primary_button_with(
-                    "dialog-confirm",
-                    "Save appearance",
-                    &CHECK,
-                    |s, tx| s.save_appearance(tx),
-                )),
-        )
+    let title = intro(
+        "RECORD APPEARANCE",
+        &format!("Customize {}", character.name),
+        None,
+    );
+    let fields = col()
+        .w_full()
+        .mt(22.0)
+        .children(ColorField::ALL.map(|f| field(edited, f)));
+    let foot = row()
+        .w_full()
+        .mt(9.0)
+        .gap(8.0)
+        .child(outline_button("reset-appearance", "Reset all", |s, _| {
+            change(s, Appearance::reset);
+        }))
+        .child(el().grow(1.0))
+        .child(outline_button("dialog-cancel", "Cancel", |s, tx| {
+            s.close_dialog(tx)
+        }))
+        .child(primary_button_with(
+            "dialog-confirm",
+            "Save appearance",
+            &CHECK,
+            |s, tx| s.save_appearance(tx),
+        ));
+    let content = [corner_close(), title, preview, fields, foot];
+    tall_sheet(660.0, 28.0, metrics, content)
 }
 
 fn field(edited: &Appearance, field: ColorField) -> El {
@@ -112,6 +107,12 @@ fn field(edited: &Appearance, field: ColorField) -> El {
             .group_color(accent())
             .a11y_hidden(),
     );
+    /* The keyboard starts here, or Enter would press the cross. */
+    let default = if field == ColorField::Name {
+        default.autofocus()
+    } else {
+        default
+    };
     let swatches = PRESETS.map(|(name, preset)| {
         let selected = chosen == Some(preset);
         let swatch = el().size(28.0, 28.0).radius(8.0);
@@ -194,10 +195,24 @@ fn field(edited: &Appearance, field: ColorField) -> El {
         .children(mixing.map(|hsv| mixer(edited, hsv)))
 }
 
+/// How far an arrow key goes to the right and up, as a share of the whole. Farther with Shift.
+fn arrow(event: &KeyEvent) -> Option<(f32, f32)> {
+    let step = if event.mods.shift { 0.1 } else { 0.01 };
+    match event.key {
+        Key::Left => Some((-step, 0.0)),
+        Key::Right => Some((step, 0.0)),
+        Key::Up => Some((0.0, step)),
+        Key::Down => Some((0.0, -step)),
+        _ => None,
+    }
+}
+
 /// Mixes a color: a field for saturation and brightness, a bar for the hue, and its code.
 fn mixer(edited: &Appearance, [hue, saturation, value]: [f32; 3]) -> El {
     const WIDTH: f32 = 320.0;
     const HEIGHT: f32 = 132.0;
+    /* The end of the bar is red again, like its beginning. */
+    const LAST_HUE: f32 = 0.9999;
     let shown = |rgb: [u8; 3]| color(Some(rgb), Color::WHITE);
     let pure = shown(from_hsv([hue, 1.0, 1.0]));
     let knob = |x: f32, y: f32, fill: Color| {
@@ -238,6 +253,20 @@ fn mixer(edited: &Appearance, [hue, saturation, value]: [f32; 3]) -> El {
                 edited.mix(|hsv| (hsv[1], hsv[2]) = (x, 1.0 - y))
             });
         })
+        .focusable(true)
+        .on_key(|s: &mut Gallery, event, tx| {
+            let Some((right, up)) = arrow(event) else {
+                return false;
+            };
+            tx.instant();
+            change(s, |edited| {
+                edited.mix(|hsv| {
+                    hsv[1] = (hsv[1] + right).clamp(0.0, 1.0);
+                    hsv[2] = (hsv[2] + up).clamp(0.0, 1.0);
+                });
+            });
+            true
+        })
         .child(knob(
             saturation * WIDTH,
             (1.0 - value) * HEIGHT,
@@ -259,8 +288,20 @@ fn mixer(edited: &Appearance, [hue, saturation, value]: [f32; 3]) -> El {
                 return;
             }
             tx.instant();
-            let hue = (drag.x / WIDTH).clamp(0.0, 0.9999);
+            let hue = (drag.x / WIDTH).clamp(0.0, LAST_HUE);
             change(s, |edited| edited.mix(|hsv| hsv[0] = hue));
+        })
+        .range_value(f64::from(hue * 360.0), 0.0, 360.0)
+        .focusable(true)
+        .on_key(|s: &mut Gallery, event, tx| {
+            let Some((right, up)) = arrow(event) else {
+                return false;
+            };
+            tx.instant();
+            change(s, |edited| {
+                edited.mix(|hsv| hsv[0] = (hsv[0] + right + up).clamp(0.0, LAST_HUE));
+            });
+            true
         })
         .child(knob(hue * WIDTH, 8.0, pure));
     let code = text_input(&edited.hex, mono(CONTROL))

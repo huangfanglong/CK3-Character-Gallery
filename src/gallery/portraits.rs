@@ -162,6 +162,8 @@ impl Source {
 }
 
 pub struct CropSession {
+    /// Different for every picture that is framed.
+    number: u64,
     pub source: Source,
     pub character: String,
     pub preview: Pixels,
@@ -189,6 +191,7 @@ impl CropSession {
             (Source::Gif { .. }, None) => Pixels::new(),
         };
         let mut session = CropSession {
+            number: 0,
             source,
             character,
             preview,
@@ -296,7 +299,9 @@ impl Gallery {
     }
 
     pub fn start_crop(&mut self, source: Source, character: String) {
-        let session = CropSession::new(source, character, self.portraits.images());
+        let mut session = CropSession::new(source, character, self.portraits.images());
+        self.crops += 1;
+        session.number = self.crops;
         self.dialog = Some(Dialog::Crop(session));
     }
 
@@ -350,10 +355,7 @@ impl Gallery {
                 {
                     return Source::read_file(&path).map(Err);
                 }
-                let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase());
-                let extension = extension.filter(|e| !e.is_empty()).unwrap_or("png".into());
-                let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
-                archive::save_portrait(&data_dir, &owner, &bytes, &extension).map(Ok)
+                archive::copy_portrait(&data_dir, &owner, &path).map(Ok)
             };
             s.in_background(add, move |s, result, tx| match result {
                 Ok(Ok(file)) => {
@@ -420,7 +422,7 @@ impl Gallery {
         if session.saving {
             return;
         }
-        let id = session.character.clone();
+        let (id, number) = (session.character.clone(), session.number);
         let (source, crop) = (session.source.clone(), session.crop());
         session.saving = true;
         if self.character(&id).is_none() {
@@ -444,7 +446,7 @@ impl Gallery {
             Ok::<_, String>(file.display().to_string())
         };
         self.in_background(save, move |s, result, tx| {
-            let open = matches!(&s.dialog, Some(Dialog::Crop(c)) if c.character == id && c.saving);
+            let open = matches!(&s.dialog, Some(Dialog::Crop(crop)) if crop.number == number);
             match result {
                 /* Cancelled in the meantime: nothing of it may stay behind. */
                 Ok(image) if !open => s.delete_unused(vec![image], |_, _, _| {}),

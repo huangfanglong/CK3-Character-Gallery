@@ -13,6 +13,9 @@ use super::{ArchiveState, Dialog, Gallery};
 use crate::sample;
 use crate::windows::documents_folder;
 
+/// How often a settings file is read again that another program holds.
+const SETTINGS_RETRY: Duration = Duration::from_secs(1);
+
 /// Hears how many recovery copies were removed.
 type Done = Box<dyn FnOnce(Result<usize, String>) + Send>;
 
@@ -58,6 +61,11 @@ impl Saver {
                 "The archive is shutting down. No new saves can be queued.".into(),
             ));
         }
+    }
+
+    #[cfg(test)]
+    pub fn is_idle(&self) -> bool {
+        *self.waiting.0.lock().unwrap() == 0
     }
 
     /// Takes no more saves and waits for the ones already asked for.
@@ -106,11 +114,15 @@ impl Gallery {
         }
     }
 
-    /// Runs at the start and behind "Try again".
-    pub fn open_archive(&mut self) {
-        if self.archive == ArchiveState::Open {
-            return;
+    /// Behind "Try again". One attempt after the other: opening can also write the archive.
+    pub fn try_again(&mut self) {
+        if matches!(self.archive, ArchiveState::Failed(_)) {
+            self.archive = ArchiveState::Opening;
+            self.open_archive();
         }
+    }
+
+    pub(crate) fn open_archive(&mut self) {
         let data_dir = self.data_dir.clone();
         let read = move || {
             let opened = archive::open(&data_dir)?;
@@ -154,8 +166,35 @@ impl Gallery {
             self.inform(warning, tx);
         }
         self.sync_dock();
-        self.start_dock();
+        self.start_dock(tx);
+        if self.waits_for_settings() {
+            tx.wake_after(SETTINGS_RETRY);
+        }
         tx.instant();
+    }
+
+    fn waits_for_settings(&self) -> bool {
+        self.archive == ArchiveState::Open && !(self.settings_loaded && self.dock.has_settings())
+    }
+
+    /// Another program can hold a settings file at the start. The user's choices are still in
+    /// there, so it is read again until that works. True if something changed.
+    pub fn poll_settings(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if !self.waits_for_settings() || now < self.next_settings_look {
+            return false;
+        }
+        self.next_settings_look = now + SETTINGS_RETRY.as_secs_f64();
+        tx.wake_after(SETTINGS_RETRY);
+        let gallery = !self.settings_loaded && self.load_settings().is_ok();
+        let dock = !self.dock.has_settings() && self.load_dock_settings(tx).is_ok();
+        gallery | dock
+    }
+
+    fn load_settings(&mut self) -> Result<(), String> {
+        self.settings = Settings::load(&self.data_dir, self.data_dir.parent())?;
+        self.settings_loaded = true;
+        self.sync_dock();
+        Ok(())
     }
 
     /// Without its archive the gallery is empty or a sample, while the file on disk is not.
@@ -250,20 +289,15 @@ impl Gallery {
         });
     }
 
-    /// Changes the gallery's settings. While another program holds the file, the user's choices
-    /// are still in there: nothing may be saved over them, and the next change reads it again.
+    /// Changes the gallery's settings, but never before the user's choices were read.
     pub fn change_settings(&mut self, tx: &mut Tx, change: impl FnOnce(&mut Settings)) {
         if self.archive != ArchiveState::Open {
             return;
         }
-        if !self.settings_loaded {
-            match Settings::load(&self.data_dir, self.data_dir.parent()) {
-                Ok(settings) => {
-                    self.settings = settings;
-                    self.settings_loaded = true;
-                }
-                Err(error) => return self.inform(error, tx),
-            }
+        if !self.settings_loaded
+            && let Err(error) = self.load_settings()
+        {
+            return self.inform(error, tx);
         }
         change(&mut self.settings);
         if let Err(error) = self.settings.save(&self.data_dir) {
@@ -287,7 +321,9 @@ impl Gallery {
                 .flat_map(|collection| &collection.characters)
                 .any(|character| character.images.contains(image))
         };
-        let mut unused: Vec<String> = images.into_iter().filter(|image| !used(image)).collect();
+        /* The characters of the sample have portraits without files. */
+        let is_unused = |image: &String| !image.is_empty() && !used(image);
+        let mut unused: Vec<String> = images.into_iter().filter(is_unused).collect();
         unused.sort();
         unused.dedup();
         let data_dir = self.data_dir.clone();

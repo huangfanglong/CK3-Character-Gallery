@@ -259,6 +259,13 @@ fn executable(pid: u32) -> Option<String> {
 }
 
 /// The window without the invisible borders for resizing.
+/// The visible window with its title bar and borders, and the game's own picture in it.
+pub fn window_and_picture(hwnd: isize) -> Option<(Rect, Rect)> {
+    let _pixels = PhysicalPixels::enter();
+    let client = Placement::of(hwnd as HWND)?.client;
+    Some((visible_frame(hwnd as HWND)?, client))
+}
+
 fn visible_frame(hwnd: HWND) -> Option<Rect> {
     let mut frame = RECT::default();
     let (data, size) = ((&raw mut frame).cast(), size_of::<RECT>() as u32);

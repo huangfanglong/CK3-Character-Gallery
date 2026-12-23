@@ -9,8 +9,8 @@ use std::thread::{self, JoinHandle};
 use windows_sys::Win32::Foundation::{GENERIC_ALL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
-    DeleteObject, EndPaint, FillRect, HDC, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectObject,
-    UpdateWindow,
+    DeleteObject, EndPaint, FillRect, GdiFlush, HDC, InvalidateRect, PAINTSTRUCT, SRCCOPY,
+    SelectObject, UpdateWindow,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, CreateDesktopW, HDESK, SetThreadDesktop,
@@ -118,6 +118,7 @@ impl TestWindow {
             PAINT.set(Some(Box::new(paint)));
             let hwnd = create(&title, STYLE | WS_VISIBLE, width, height);
             UpdateWindow(hwnd);
+            GdiFlush();
             SetTimer(hwnd, 1, 10, None);
             ready.send((hwnd as isize, GetCurrentThreadId())).unwrap();
             let mut message = MSG::default();

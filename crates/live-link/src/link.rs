@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::engine::Engine;
 use crate::error::{Error, Result};
@@ -17,7 +18,11 @@ const READ_INTERRUPTED: &str =
 const WRITE_INTERRUPTED: &str = "Live Game Link was interrupted during a write. Check the character in CK3 before saving; the final DNA state is unconfirmed.";
 const MAX_MESSAGE: usize = 600;
 
+/// How long dropping the link waits for a change of DNA that has begun.
+const PATIENCE: Duration = Duration::from_secs(10);
+
 type Job = Box<dyn FnOnce(&mut Engine) + Send>;
+type CreateEngine = Arc<dyn Fn() -> Engine + Send + Sync>;
 
 /// The connection to the running game. It starts turned off, and nothing touches the game before
 /// it is turned on.
@@ -25,39 +30,58 @@ type Job = Box<dyn FnOnce(&mut Engine) + Send>;
 /// One thread carries out all requests strictly in the order in which they were made. Each request
 /// calls its `reply` exactly once and on that thread. An error is a message for the user.
 ///
-/// Dropping the link turns it off and waits for the thread. This is quick unless a change of DNA has
-/// begun, which is always finished and checked first. So drop it before the app exits, and never
-/// let a reply wait for the thread that drops it.
+/// Dropping the link turns it off and waits for the thread, but not longer than ten seconds. This is
+/// quick unless a change of DNA has begun, which is always finished and checked first. So drop it
+/// before the app exits, and never let a reply wait for the thread that drops it.
 pub struct LiveLink {
     /// Raised to end the requests that were made while the link was on. `None` while it is off.
     stop: Mutex<Option<Arc<AtomicBool>>>,
+    create_engine: CreateEngine,
+    /// Without this, the worker ends after the last request.
     jobs: Option<Sender<Job>>,
-    worker: Option<JoinHandle<()>>,
+    worker: JoinHandle<()>,
+    patience: Duration,
+}
+
+fn start_worker(create_engine: CreateEngine) -> (Option<Sender<Job>>, JoinHandle<()>) {
+    let (jobs, received) = channel::<Job>();
+    let work = move || {
+        let mut engine = create_engine();
+        for job in received {
+            job(&mut engine);
+        }
+    };
+    let worker = thread::Builder::new()
+        .name("live-link".to_owned())
+        .spawn(work);
+    (Some(jobs), worker.expect("Windows can start a thread"))
 }
 
 impl LiveLink {
     /// `cache_file` keeps what was found out about the installed build of CK3, which takes long.
     pub fn new(cache_file: PathBuf) -> Self {
-        Self::start(move || Engine::new(cache_file))
+        Self::start(move || Engine::new(cache_file.clone()))
     }
 
-    fn start(create_engine: impl FnOnce() -> Engine + Send + 'static) -> Self {
-        let (jobs, received) = channel::<Job>();
-        let work = move || {
-            let mut engine = create_engine();
-            for job in received {
-                job(&mut engine);
-            }
-        };
-        let worker = thread::Builder::new()
-            .name("live-link".to_owned())
-            .spawn(work);
-        let worker = worker.expect("Windows can start a thread");
+    fn start(create_engine: impl Fn() -> Engine + Send + Sync + 'static) -> Self {
+        let create_engine: CreateEngine = Arc::new(create_engine);
+        let (jobs, worker) = start_worker(create_engine.clone());
         Self {
             stop: Mutex::default(),
-            jobs: Some(jobs),
-            worker: Some(worker),
+            create_engine,
+            jobs,
+            worker,
+            patience: PATIENCE,
         }
+    }
+
+    /// Goes on with a new thread, for when the game does not let the old one go on. Requests that
+    /// are not answered yet end like after turning the link off, whenever that is possible.
+    pub fn restart(&mut self) {
+        let was_on = self.stop().is_some();
+        self.set_enabled(false);
+        (self.jobs, self.worker) = start_worker(self.create_engine.clone());
+        self.set_enabled(was_on);
     }
 
     /// Turns the link on or off. Turning it off ends a running search soon, answers every waiting
@@ -152,10 +176,10 @@ impl Drop for LiveLink {
         self.set_enabled(false);
         self.jobs = None;
         // A reply can own the link. Its thread cannot wait for itself.
-        if let Some(worker) = self.worker.take()
-            && worker.thread().id() != thread::current().id()
-        {
-            let _ = worker.join();
+        let is_worker = self.worker.thread().id() == thread::current().id();
+        let start = Instant::now();
+        while !is_worker && !self.worker.is_finished() && start.elapsed() < self.patience {
+            thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -174,8 +198,32 @@ mod tests {
     const WAS_TURNED_OFF: &str = "Live Game Link was turned off.";
 
     fn link(simulation: &Simulation) -> LiveLink {
-        let engine = simulation.engine();
-        LiveLink::start(move || engine)
+        LiveLink::start(simulation.engines())
+    }
+
+    /// A link that is stuck in its first request until the sender is used or dropped.
+    fn stuck_link(
+        simulation: &Simulation,
+    ) -> (LiveLink, Receiver<Result<Target, String>>, Sender<()>) {
+        let (go_on, may_go_on) = channel::<()>();
+        let (begun, has_begun) = channel();
+        let first = Mutex::new(Some((may_go_on, begun)));
+        let engines = simulation.engines();
+        let link = LiveLink::start(move || match first.lock().unwrap().take() {
+            Some((may_go_on, begun)) => {
+                let open = move |_: &Game, _| {
+                    begun.send(()).unwrap();
+                    let _ = may_go_on.recv();
+                    Err(Error::Stopped)
+                };
+                Engine::with(Box::new(open), Arc::new(|| 0), Vec::new(), PathBuf::new())
+            }
+            None => engines(),
+        });
+        link.set_enabled(true);
+        let answer = ask(|reply| link.detect(simulation.game.clone(), false, reply));
+        has_begun.recv_timeout(PATIENCE).unwrap();
+        (link, answer, go_on)
     }
 
     /// Makes a request and returns where its answer arrives.
@@ -361,6 +409,34 @@ mod tests {
             assert_eq!(simulation.state().dna()[3 * 4 + 1], 211);
             assert_eq!(simulation.state().writes.len(), 1);
         }
+    }
+
+    #[test]
+    fn a_game_that_never_answers_is_left_behind() {
+        let simulation = Simulation::new();
+        let (mut link, stuck, go_on) = stuck_link(&simulation);
+        let waiting = ask(|reply| link.detect(simulation.game.clone(), false, reply));
+        link.restart();
+        let answer = ask(|reply| link.detect(simulation.game.clone(), false, reply));
+        assert_eq!(wait(&answer).unwrap().name, "Aella");
+        assert!(stuck.try_recv().is_err() && waiting.try_recv().is_err());
+        drop(go_on);
+        assert_eq!(wait(&stuck).unwrap_err(), WAS_TURNED_OFF);
+        assert_eq!(wait(&waiting).unwrap_err(), WAS_TURNED_OFF);
+
+        link.set_enabled(false);
+        link.restart();
+        let answer = ask(|reply| link.detect(simulation.game.clone(), false, reply));
+        assert_eq!(wait(&answer).unwrap_err(), "Live Game Link is turned off.");
+    }
+
+    #[test]
+    fn dropping_does_not_wait_forever() {
+        let simulation = Simulation::new();
+        let (mut link, stuck, _go_on) = stuck_link(&simulation);
+        link.patience = Duration::from_millis(50);
+        drop(link);
+        assert!(stuck.try_recv().is_err(), "it was not answered yet");
     }
 
     #[test]

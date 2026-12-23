@@ -2,6 +2,7 @@
 //! its own in a temporary folder.
 
 mod collections;
+mod keyboard;
 mod library;
 mod portraits;
 mod records;
@@ -91,6 +92,23 @@ impl Test {
         let rt =
             crate::app(data_dir, crate::SIZE).headless_runtime(crate::SIZE, Env::new(false, 1.0));
         Test { rt, folder }
+    }
+
+    /// Opens the same archive again in the smallest window that the gallery can have.
+    pub fn in_smallest_window(mut self) -> Test {
+        let app = crate::app(self.s().data_dir.clone(), crate::MIN_SIZE);
+        self.rt = app.headless_runtime(crate::MIN_SIZE, Env::new(false, 1.0));
+        self.opened()
+    }
+
+    /// Whether one can scroll to this element, and it is below the title bar then.
+    #[track_caller]
+    pub fn can_be_seen(&mut self, key: &'static str) {
+        self.rt.update(move |_, tx| tx.scroll_into_view(key));
+        self.frames();
+        let (_, y) = self.rt.find(key).expect("there is such an element");
+        let visible = crate::ui::TITLE_BAR + 16.0..crate::MIN_SIZE.1 - 16.0;
+        assert!(visible.contains(&y), "{key} is at {y}");
     }
 
     pub fn opened(mut self) -> Test {

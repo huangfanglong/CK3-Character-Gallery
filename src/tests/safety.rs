@@ -42,8 +42,25 @@ fn the_first_character_leaves_the_sample_unless_it_cannot_be_saved() {
     assert_eq!(saved[0].characters[0].name, "Olga");
 }
 
+/// As in version 4, it can be changed until the first real character or the next start.
 #[test]
-fn the_sample_cannot_be_moved_deleted_or_exported() {
+fn nothing_that_happens_to_the_sample_is_saved() {
+    let mut test = Test::open(&[Collection::new("Default")]);
+    let first = format!("card-{}", test.s().at(test.s().visible()[0]).id);
+    test.click(&first);
+    test.press(Key::Delete);
+    test.press(Key::Enter);
+    test.says("Character record deleted.");
+    std::thread::sleep(Duration::from_millis(50));
+    test.frames();
+    let message = test.s().toast.as_ref().map(|toast| toast.message.clone());
+    assert_eq!(message, None, "it has no portrait files that could be left");
+    assert_eq!(test.names().len(), 5);
+    assert!(test.s().is_sample() && test.saved()[0].characters.is_empty());
+}
+
+#[test]
+fn the_sample_cannot_be_moved_or_exported() {
     let mut test = Test::open(&[Collection::new("Default")]);
     let first = format!("card-{}", test.s().at(test.s().visible()[0]).id);
     test.right_click(&first);
@@ -101,6 +118,35 @@ fn an_archive_in_use_is_not_overwritten_and_can_be_opened_later() {
     test.click("try-again");
     test.until("the archive is open", |s| s.archive == ArchiveState::Open);
     assert_eq!(test.names(), ["Astrid", "Zoe", "Matilda"]);
+}
+
+/// Every attempt also writes, so two at once could spoil each other.
+#[test]
+fn only_one_attempt_to_open_the_archive_runs_at_a_time() {
+    let mut holder = None;
+    let mut test = Test::unopened(|data_dir| {
+        archive::save(data_dir, &court()).unwrap();
+        holder = Some(held(data_dir));
+    })
+    .opened();
+    let messages = |test: &Test| test.s().toast.as_ref().map_or(0, |toast| toast.id);
+    let before = messages(&test);
+    test.rt.update(|s, _| {
+        s.try_again();
+        assert_eq!(s.archive, ArchiveState::Opening);
+        s.try_again();
+    });
+    test.until("it failed again", |s| {
+        matches!(s.archive, ArchiveState::Failed(_))
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    test.frames();
+    assert_eq!(messages(&test), before + 1);
+    drop(holder);
+    test.click("try-again");
+    test.until("the archive is open", |s| s.archive == ArchiveState::Open);
+    test.rt.update(|s, _| s.try_again());
+    assert_eq!(test.s().archive, ArchiveState::Open);
 }
 
 #[test]
@@ -177,6 +223,31 @@ fn closing_waits_for_the_last_save() {
     test.rt.frame(0.02);
     test.s().saver.finish(Duration::from_secs(5));
     assert_eq!(test.saved()[0].characters[2].title, "Last words");
+}
+
+/// The program can end as soon as Rune has asked it to quit.
+#[test]
+fn a_shutdown_of_windows_waits_for_the_last_save() {
+    let mut test = Test::open(&court());
+    test.click("card-m");
+    test.click("quick-title");
+    test.write("Last words");
+    test.rt.request_quit(rune::QuitReason::SessionEnd);
+    assert!(test.s().saver.is_idle());
+    assert_eq!(test.saved()[0].characters[2].title, "Last words");
+
+    /* The user can cancel the shutdown and go on. */
+    test.rt
+        .update(|s, tx| s.delete_characters(vec!["a".into()], tx));
+    test.says("deleted");
+    assert_eq!(test.saved()[0].characters.len(), 2);
+}
+
+#[test]
+fn the_archive_is_where_version_4_left_it() {
+    let roaming = PathBuf::from(r"C:\Users\Ada\AppData\Roaming");
+    let archive = r"C:\Users\Ada\AppData\Roaming\ck3-character-gallery\character_gallery_data";
+    assert_eq!(crate::users_archive(roaming), Path::new(archive));
 }
 
 const LIMIT: Duration = Duration::from_secs(5);

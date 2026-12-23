@@ -1,7 +1,9 @@
 //! Live Game Link: reading the DNA of the character that is open in the game, and writing DNA
 //! to it when the user says so.
 
-use archive::{LiveLink as LinkChoice, now};
+use std::time::Duration;
+
+use archive::{DockPreferences, LiveLink as LinkChoice, now};
 use live_link::Game;
 use rune::Tx;
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
@@ -11,6 +13,11 @@ use crate::gallery::{Dialog, Gallery};
 
 /// Seconds between two looks for the open character.
 const DETECT_INTERVAL: f64 = 1.0;
+
+/// Seconds after which the dock no longer waits for the game. The first look for the open
+/// character can search all of its memory.
+const LIMIT: f64 = 90.0;
+const DETECT_LIMIT: f64 = 600.0;
 
 /// The DNA in the clipboard, known only while the dock is visible.
 #[derive(Default)]
@@ -46,6 +53,14 @@ pub enum LinkAction {
     Undo,
 }
 
+/// An action that is not finished yet. There is only one at a time.
+pub struct LinkWork {
+    action: LinkAction,
+    /// The link was turned off since. It forgets what could be undone, but a change that has
+    /// begun is still finished.
+    turned_off: bool,
+}
+
 impl Gallery {
     pub fn answer_live_link(&mut self, enabled: bool, tx: &mut Tx) {
         let choice = if enabled {
@@ -53,7 +68,7 @@ impl Gallery {
         } else {
             LinkChoice::Declined
         };
-        if let Err(error) = self.change_dock_prefs(|prefs| prefs.live_link = choice) {
+        if let Err(error) = self.change_dock_prefs(tx, |prefs| prefs.live_link = choice) {
             return self.inform(error, tx);
         }
         if matches!(self.dialog, Some(Dialog::LiveLinkConsent)) {
@@ -74,7 +89,8 @@ impl Gallery {
         if !self.dock.link_enabled() {
             return self.answer_live_link(true, tx);
         }
-        if let Err(error) = self.change_dock_prefs(|prefs| prefs.live_link = LinkChoice::Off) {
+        let turn_off = |prefs: &mut DockPreferences| prefs.live_link = LinkChoice::Off;
+        if let Err(error) = self.change_dock_prefs(tx, turn_off) {
             return self.inform(error, tx);
         }
         self.apply_link_setting();
@@ -91,26 +107,65 @@ impl Gallery {
         }
         if !enabled {
             self.dock.target = None;
-            self.dock.detecting = false;
             self.dock.applied = None;
-            /* Only a panel of the link closes with it. A draft or a portrait is the user's own
-            work. While DNA is being written, the link still reports how that ended. */
-            let writing = self.dock.busy
-                && matches!(
-                    self.dock.last_link_action,
-                    Some(LinkAction::Apply | LinkAction::Undo)
-                );
-            if !writing {
-                self.dock.link_session += 1;
-                if self.dock.last_link_action.take().is_some() {
-                    self.dock.busy = false;
-                }
-                if matches!(self.dock.panel, Panel::Error { live: true, .. }) {
-                    self.dock.panel = Panel::Compact;
+            match &mut self.dock.link_work {
+                /* The user has to hear how a change of DNA ended. */
+                Some(work) if work.action != LinkAction::Import => work.turned_off = true,
+                _ => {
+                    self.forget_link_work();
+                    self.dock.last_link_action = None;
+                    /* Only a panel of the link closes with it. A draft or a portrait is the
+                    user's own work. */
+                    if matches!(self.dock.panel, Panel::Error { live: true, .. }) {
+                        self.dock.panel = Panel::Compact;
+                    }
                 }
             }
         }
         self.publish_dock();
+    }
+
+    /// Answers that are still on their way come too late from now on.
+    fn forget_link_work(&mut self) {
+        self.dock.link_session += 1;
+        self.dock.link_work = None;
+        self.dock.detecting = false;
+        self.dock.link_deadline = None;
+    }
+
+    /// Takes the action that an answer belongs to. Nothing if the answer comes too late.
+    fn finish_link_work(&mut self, session: u64) -> Option<LinkWork> {
+        if self.dock.link_session != session {
+            return None;
+        }
+        self.dock.link_deadline = None;
+        self.dock.link_work.take()
+    }
+
+    /// Without this, a game that does not answer would block the dock until the next start.
+    pub(super) fn give_up_on_link_if_late(&mut self, now: f64) {
+        if self
+            .dock
+            .link_deadline
+            .is_none_or(|deadline| now < deadline)
+        {
+            return;
+        }
+        let action = self.dock.link_work.as_ref().map(|work| work.action);
+        self.forget_link_work();
+        self.dock.applied = None;
+        if let Some(link) = &mut self.dock.link {
+            link.restart();
+        }
+        match action {
+            Some(LinkAction::Import) => self.link_error(
+                "CK3 did not respond in time. The live-game operation was interrupted.".into(),
+            ),
+            Some(_) => self.link_error(
+                "CK3 stopped responding during a write. Check the character in CK3 before saving; the final DNA state is unconfirmed.".into(),
+            ),
+            None => {}
+        }
     }
 
     /// What Apply would write, in the words the user sees. Copied DNA comes first.
@@ -153,7 +208,7 @@ impl Gallery {
 
     pub(super) fn look_for_target(&mut self, now: f64) {
         let due = now >= self.dock.last_detection + DETECT_INTERVAL;
-        if !self.dock.link_enabled() || self.dock.detecting || self.dock.busy || !due {
+        if !self.dock.link_enabled() || self.dock.detecting || self.dock.is_busy() || !due {
             return;
         }
         let (Some(link), Some(game)) = (&self.dock.link, self.linked_game()) else {
@@ -161,6 +216,7 @@ impl Gallery {
         };
         self.dock.last_detection = now;
         self.dock.detecting = true;
+        self.dock.link_deadline = Some(now + DETECT_LIMIT);
         let (app, session, pid) = (self.app.clone(), self.dock.link_session, game.pid);
         /* The buttons stay off until a character is found, so coming back to the game is the
         user's way to have a failed search tried again at once. */
@@ -171,6 +227,9 @@ impl Gallery {
                     return;
                 }
                 s.dock.detecting = false;
+                if s.dock.link_work.is_none() {
+                    s.dock.link_deadline = None;
+                }
                 let same_game = s.dock.game.as_ref().is_some_and(|game| game.pid == pid);
                 /* No open window and a game that is still loading are ordinary. */
                 s.dock.target = found.ok().filter(|_| same_game);
@@ -180,7 +239,10 @@ impl Gallery {
     }
 
     /// Prepares an action of the link. Nothing if it cannot start.
-    fn begin_link(&mut self, action: LinkAction) -> Option<Game> {
+    fn begin_link(&mut self, action: LinkAction, tx: &mut Tx) -> Option<Game> {
+        if self.dock.link_work.is_some() {
+            return None;
+        }
         self.dock.last_link_action = Some(action);
         if !self.dock.link_enabled() {
             self.link_error(
@@ -191,13 +253,18 @@ impl Gallery {
         let game = self.linked_game();
         if game.is_none() {
             self.link_error("Focus CK3 before using Live Game Link.".into());
+            return None;
         }
-        self.dock.busy = game.is_some();
+        self.dock.link_work = Some(LinkWork {
+            action,
+            turned_off: false,
+        });
+        self.dock.link_deadline = Some(tx.clock() + LIMIT);
+        tx.wake_after(Duration::from_secs_f64(LIMIT + 0.1));
         game
     }
 
     fn link_error(&mut self, message: String) {
-        self.dock.busy = false;
         self.dock.panel = Panel::Error {
             message,
             live: true,
@@ -208,9 +275,9 @@ impl Gallery {
     pub(super) fn retry_link(&mut self, tx: &mut Tx) {
         self.dock.panel = Panel::Compact;
         match self.dock.last_link_action {
-            Some(LinkAction::Import) => self.link_import(),
+            Some(LinkAction::Import) => self.link_import(tx),
             Some(LinkAction::Apply) => self.link_apply(tx),
-            Some(LinkAction::Undo) => self.link_undo(),
+            Some(LinkAction::Undo) => self.link_undo(tx),
             None => {}
         }
     }
@@ -218,11 +285,10 @@ impl Gallery {
     pub(super) fn close_link_error(&mut self) {
         self.dock.last_link_action = None;
         self.dock.panel = Panel::Compact;
-        self.dock.busy = false;
     }
 
-    pub(super) fn link_import(&mut self) {
-        let Some(game) = self.begin_link(LinkAction::Import) else {
+    pub(super) fn link_import(&mut self, tx: &mut Tx) {
+        let Some(game) = self.begin_link(LinkAction::Import, tx) else {
             return;
         };
         self.dock.applied = None;
@@ -230,10 +296,9 @@ impl Gallery {
         let Some(link) = &self.dock.link else { return };
         link.import(game, move |imported| {
             app.update(move |s, tx| {
-                if s.dock.link_session != session {
+                if s.finish_link_work(session).is_none() {
                     return;
                 }
-                s.dock.busy = false;
                 match imported {
                     Ok(imported) => {
                         s.dock.last_link_action = None;
@@ -252,44 +317,69 @@ impl Gallery {
     }
 
     pub(super) fn link_apply(&mut self, tx: &mut Tx) {
+        /* From here on a second click does nothing. It would take the DNA that the first one
+        wrote for the original, and Undo could not bring the real one back. */
+        let Some(game) = self.begin_link(LinkAction::Apply, tx) else {
+            return;
+        };
+        let session = self.dock.link_session;
         /* The clipboard can have changed since the button was turned on. */
-        tx.read_clipboard(|s: &mut Gallery, content, _| {
+        tx.read_clipboard(move |s: &mut Gallery, content, _| {
+            if s.dock.link_session != session {
+                return;
+            }
             s.dock.clipboard.read(content.text());
             let copied = s.dock.clipboard.dna.clone().filter(|_| s.dock.clipboard.kind.is_some());
             let dna = copied.or_else(|| s.linked_selection().map(|c| c.dna.clone()));
-            let Some(game) = s.begin_link(LinkAction::Apply) else { return };
-            let Some(dna) = dna else {
-                return s.link_error("Copy persistent or Base64 DNA, or select a gallery character with persistent Ruler Designer DNA in Bloodline first.".into());
+            let turned_off = s.dock.link_work.as_ref().is_some_and(|work| work.turned_off);
+            let problem = match dna {
+                _ if turned_off => "Live Game Link was turned off.",
+                Some(dna) => return s.apply_dna(game, dna),
+                None => "Copy persistent or Base64 DNA, or select a gallery character with persistent Ruler Designer DNA in Bloodline first.",
             };
-            s.dock.applied = None;
-            let (app, session) = (s.app.clone(), s.dock.link_session);
-            let Some(link) = &s.dock.link else { return };
-            link.apply(game, dna, move |applied| {
-                app.update(move |s, _| {
-                    if s.dock.link_session != session {
-                        return;
-                    }
-                    s.dock.busy = false;
-                    match applied {
-                        Ok(applied) => {
-                            s.dock.last_link_action = None;
-                            s.dock.applies += 1;
-                            s.dock.applied = s.dock.link_enabled().then_some(Applied {
-                                id: s.dock.applies,
-                                name: applied.target.name,
-                                undo_until: applied.undo_until,
-                            });
-                            s.publish_dock();
-                        }
-                        Err(error) => s.link_error(error),
-                    }
-                });
-            });
-            s.publish_dock();
+            s.finish_link_work(session);
+            s.link_error(problem.into());
         });
     }
 
-    pub(super) fn link_undo(&mut self) {
+    fn apply_dna(&mut self, game: Game, dna: String) {
+        self.dock.applied = None;
+        let (app, session) = (self.app.clone(), self.dock.link_session);
+        let Some(link) = &self.dock.link else { return };
+        link.apply(game, dna, move |applied| {
+            app.update(move |s, _| s.dna_applied(session, applied));
+        });
+    }
+
+    pub(super) fn dna_applied(
+        &mut self,
+        session: u64,
+        applied: Result<live_link::Applied, String>,
+    ) {
+        let Some(work) = self.finish_link_work(session) else {
+            return;
+        };
+        let applied = match applied {
+            Ok(applied) => applied,
+            Err(error) => return self.link_error(error),
+        };
+        self.dock.last_link_action = None;
+        let name = applied.target.name;
+        if work.turned_off {
+            return self.dock_error(format!(
+                "Live Game Link was turned off while it changed {name}. The new DNA is in CK3 and can no longer be undone here. Check the character before you save."
+            ));
+        }
+        self.dock.applies += 1;
+        self.dock.applied = Some(Applied {
+            id: self.dock.applies,
+            name,
+            undo_until: applied.undo_until,
+        });
+        self.publish_dock();
+    }
+
+    pub(super) fn link_undo(&mut self, tx: &mut Tx) {
         if self
             .dock
             .applied
@@ -299,26 +389,36 @@ impl Gallery {
             self.dock.last_link_action = Some(LinkAction::Undo);
             return self.link_error("The guarded undo window has expired.".into());
         }
-        let Some(game) = self.begin_link(LinkAction::Undo) else {
+        let Some(game) = self.begin_link(LinkAction::Undo, tx) else {
             return;
         };
         let (app, session) = (self.app.clone(), self.dock.link_session);
         let Some(link) = &self.dock.link else { return };
         link.undo(game, move |undone| {
-            app.update(move |s, _| {
-                if s.dock.link_session != session {
-                    return;
-                }
-                s.dock.busy = false;
-                match undone {
-                    Ok(_) => {
-                        s.dock.last_link_action = None;
-                        s.dock.applied = None;
-                        s.publish_dock();
-                    }
-                    Err(error) => s.link_error(error),
-                }
-            });
+            app.update(move |s, _| s.dna_restored(session, undone));
         });
+    }
+
+    pub(super) fn dna_restored(
+        &mut self,
+        session: u64,
+        restored: Result<live_link::Target, String>,
+    ) {
+        let Some(work) = self.finish_link_work(session) else {
+            return;
+        };
+        let target = match restored {
+            Ok(target) => target,
+            Err(error) => return self.link_error(error),
+        };
+        self.dock.last_link_action = None;
+        self.dock.applied = None;
+        if work.turned_off {
+            let name = target.name;
+            return self.dock_error(format!(
+                "Live Game Link was turned off while it restored {name}. The previous DNA is back in CK3. Check the character before you save."
+            ));
+        }
+        self.publish_dock();
     }
 }

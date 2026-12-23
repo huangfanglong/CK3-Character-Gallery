@@ -19,7 +19,7 @@ fn hold(path: &Path) -> File {
 }
 
 fn old_profile(folder: &Path, files: &[(&str, &[u8])]) -> PathBuf {
-    let profile = folder.join("CK3 Character Gallery");
+    let profile = folder.join("ck3-character-gallery");
     let database = profile.join("Local Storage").join("leveldb");
     fs::create_dir_all(&database).unwrap();
     for (name, content) in files {
@@ -173,6 +173,10 @@ fn settings_of_version_4_are_taken_over_once() {
         "The profile is only read."
     );
 
+    // A damaged file is no reason to forget them.
+    fs::write(data_dir.join("gallery-settings.json"), "{ \"favorites\": ").unwrap();
+    assert_eq!(Settings::load(&data_dir, Some(&profile)).unwrap(), settings);
+
     fs::write(database.join("000003.log"), "changed").unwrap();
     assert_eq!(Settings::load(&data_dir, Some(&profile)).unwrap(), settings);
 }
@@ -246,7 +250,7 @@ fn a_damaged_old_profile_is_no_problem() {
                 let _ = fs::remove_file(folder.join("gallery-settings.json"));
             }
         }
-        fs::remove_dir_all(folder.join("CK3 Character Gallery")).unwrap();
+        fs::remove_dir_all(folder.join("ck3-character-gallery")).unwrap();
     }
 }
 

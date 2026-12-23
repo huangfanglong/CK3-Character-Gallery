@@ -234,8 +234,14 @@ pub fn import_collection(data_dir: &Path, folder: &Path, name: &str) -> Result<C
 fn import_character(
     data_dir: &Path,
     folder: &Path,
-    fields: Map<String, Value>,
+    mut fields: Map<String, Value>,
 ) -> Result<Character, String> {
+    // Version 4 leaves out what is no text here. A number would look like DNA that is ready.
+    for key in ["title", "note", "dna"] {
+        if !fields.get(key).is_some_and(Value::is_string) {
+            fields.shift_remove(key);
+        }
+    }
     let has_list = fields.get("images").is_some_and(Value::is_array);
     let (source, _) = Character::from_fields(fields);
     let images = folder.join("images");

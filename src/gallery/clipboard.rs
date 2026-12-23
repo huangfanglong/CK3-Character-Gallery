@@ -172,6 +172,18 @@ impl Gallery {
         });
     }
 
+    /// Takes back the last change in the DNA editor, or repeats it.
+    pub fn undo_dna(&mut self, redo: bool, tx: &mut Tx) {
+        match &mut self.dialog {
+            Some(Dialog::Dna { text, .. }) if redo => text.redo(),
+            Some(Dialog::Dna { text, .. }) => text.undo(),
+            _ => self.inform(
+                "Undo and redo work while you edit DNA in the workbench.",
+                tx,
+            ),
+        }
+    }
+
     pub fn clear_dna(&mut self, tx: &mut Tx) {
         if let Some(Dialog::Dna { text, .. }) = &mut self.dialog {
             text.replace_text_recorded("");

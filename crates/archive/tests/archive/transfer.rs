@@ -257,6 +257,7 @@ fn odd_values_do_not_stop_an_import() {
               "images": ["a.png"], "coverIndex": object, "nameColor": "#000000", "titleColor": "#12345g",
               "imageUrl": "https://example.com/tracker.png" },
             { "id": "portraits", "name": "Portraits", "tags": ["king", 1066, object], "coverIndex": 3,
+              "dna": 5, "title": 1066, "note": true,
               "images": ["", r"character_gallery_data\images\1\a.png", null, "b.png"] },
         ]),
     );
@@ -291,6 +292,8 @@ fn odd_values_do_not_stop_an_import() {
     );
     assert_eq!(contents(&portraits.images), ["a.png", "b.png"]);
     assert_eq!(portraits.tags, ["king", "1066"]);
+    let texts = [&portraits.dna, &portraits.title, &portraits.note];
+    assert_eq!(texts, ["", "", ""], "Only text counts as such.");
     assert_eq!(
         portraits.cover_index, 1,
         "The cover is still the same portrait."

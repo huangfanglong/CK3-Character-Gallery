@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use archive::{delete_image, resolve_image, save_loop, save_portrait};
+use archive::{copy_portrait, delete_image, resolve_image, save_loop, save_portrait};
 
 use crate::{TestFolder, names_in};
 
@@ -45,6 +45,21 @@ fn portraits_stay_in_the_folder_of_their_character() {
         }
     }
     assert_eq!(names_in(&folder.join("images")).len(), 1);
+}
+
+#[test]
+fn a_picture_file_is_copied_as_it_is() {
+    let folder = TestFolder::new();
+    let picture = folder.join("Portrait.JPEG");
+    fs::write(&picture, b"picture").unwrap();
+    let copy = copy_portrait(&folder, "a", &picture).unwrap();
+    assert_eq!(copy.extension().unwrap(), "jpeg");
+    assert_eq!(fs::read(copy).unwrap(), b"picture");
+
+    let missing = folder.join("missing.png");
+    let error = copy_portrait(&folder, "a", &missing).unwrap_err();
+    assert!(error.contains("missing.png"), "{error}");
+    assert_eq!(names_in(&folder.join("images").join("a")).len(), 1);
 }
 
 #[test]

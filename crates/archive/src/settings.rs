@@ -50,8 +50,8 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Reads the settings. As long as there is no file, they are taken over from the Chromium
-    /// profile of version 4 if one is given.
+    /// Reads the settings. As long as there is no usable file, they are taken over from the
+    /// Chromium profile of version 4 if one is given.
     ///
     /// An error means that the file exists but cannot be read now, because another program uses
     /// it. The user's choices are still in there, so nothing may be saved until this works. The
@@ -251,14 +251,15 @@ fn collection_name(name: &str) -> String {
     shorten(trim(name), MAX_NAME_LENGTH).to_owned()
 }
 
-/// `None` if there is no such file. A damaged one holds nothing to protect and counts as empty.
+/// `None` if there is no such file. A damaged one holds nothing to protect and counts as missing.
 fn read_settings(data_dir: &Path, name: &str, subject: &str) -> Result<Option<Value>, String> {
     let bytes = read_existing(&data_dir.join(name)).map_err(|_| {
         format!(
             "Nothing was saved, because another program is using your {subject} settings. Try again in a moment."
         )
     })?;
-    Ok(bytes.map(|bytes| parse_json(&bytes).unwrap_or_default()))
+    let value = bytes.and_then(|bytes| parse_json(&bytes));
+    Ok(value.filter(Value::is_object))
 }
 
 fn write_settings(data_dir: &Path, name: &str, content: &Value) -> Result<(), String> {

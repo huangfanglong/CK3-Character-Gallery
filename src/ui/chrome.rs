@@ -39,8 +39,8 @@ pub fn bar(s: &Gallery) -> El {
         let open = s.popup == Some(Popup::Menu(menu));
         let color = if open { ink() } else { muted() };
         let button = row().min_w(44.0).h_full().px(8.0).center().radius(6.0);
-        let button = pressable(button, format!("menu-{name}"), name, move |s, _| {
-            s.open_popup(Popup::Menu(menu));
+        let button = pressable(button, format!("menu-{name}"), name, move |s, tx| {
+            s.open_popup(Popup::Menu(menu), "menu-row-0", tx);
         })
         .expanded(open)
         .no_window_drag()
@@ -135,8 +135,8 @@ fn entries(s: &Gallery, menu: Menu) -> Vec<Entry> {
             action("Exit", "Alt+F4", |_, tx| tx.request_quit()),
         ],
         Menu::Edit => vec![
-            action("Undo DNA edit", "Ctrl+Z", hint),
-            action("Redo DNA edit", "Ctrl+Y", hint),
+            action("Undo DNA edit", "Ctrl+Z", |s, tx| s.undo_dna(false, tx)),
+            action("Redo DNA edit", "Ctrl+Y", |s, tx| s.undo_dna(true, tx)),
             action("Select multiple characters", "Ctrl+Click", |s, tx| {
                 s.start_picking(tx)
             }),
@@ -239,6 +239,8 @@ pub fn menu(s: &Gallery, menu: Menu) -> El {
         });
     popover(242.0, 15.0)
         .role("menu")
+        .focus_group()
+        .focus_return(button)
         .padding(7.0)
         .anchored(button, Side::Bottom, Align::Start, -4.0)
         .children(rows)
@@ -386,6 +388,7 @@ pub fn context_menu(s: &Gallery, x: f32, y: f32, on: &ContextTarget, metrics: &M
         .truncate();
     popover(210.0, 15.0)
         .role("menu")
+        .focus_group()
         .padding(6.0)
         .absolute(
             x.min(metrics.width - 218.0).max(8.0),

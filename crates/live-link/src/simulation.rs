@@ -149,21 +149,33 @@ impl Simulation {
 
     /// An engine for this game. It looks for the configuration of mods in the folder `user`.
     pub fn engine(&self) -> Engine {
-        let state = self.state.clone();
-        let open = move |_: &Game, access| {
-            let mut opened = lock(&state);
-            opened.opened.push(access);
-            opened.notify(Event::Opened(access));
-            opened.open_handles += 1;
-            Ok(Box::new(SimulatedProcess {
-                state: state.clone(),
-                access,
-            }) as Box<dyn Process>)
-        };
-        let clock = self.clock.clone();
-        let clock = Arc::new(move || clock.load(Ordering::Relaxed));
-        let user_data = vec![self.folder.path("user")];
-        Engine::with(Box::new(open), clock, user_data, self.cache_file())
+        self.engines()()
+    }
+
+    /// Creates such engines.
+    pub fn engines(&self) -> impl Fn() -> Engine + Send + Sync + use<> {
+        let (state, clock) = (self.state.clone(), self.clock.clone());
+        let (user_data, cache_file) = (self.folder.path("user"), self.cache_file());
+        move || {
+            let (state, clock) = (state.clone(), clock.clone());
+            let open = move |_: &Game, access| {
+                let mut opened = lock(&state);
+                opened.opened.push(access);
+                opened.notify(Event::Opened(access));
+                opened.open_handles += 1;
+                Ok(Box::new(SimulatedProcess {
+                    state: state.clone(),
+                    access,
+                }) as Box<dyn Process>)
+            };
+            let clock = Arc::new(move || clock.load(Ordering::Relaxed));
+            Engine::with(
+                Box::new(open),
+                clock,
+                vec![user_data.clone()],
+                cache_file.clone(),
+            )
+        }
     }
 
     pub fn process(&self) -> SimulatedProcess {

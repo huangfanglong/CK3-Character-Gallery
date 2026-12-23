@@ -335,11 +335,13 @@ impl Gallery {
         self.picked_collections = Some(picked);
     }
 
-    pub fn open_popup(&mut self, popup: Popup) {
-        self.popup = if self.popup.as_ref() == Some(&popup) {
-            None
+    /// Opens a menu or closes it again. The keyboard goes on with the element `first` in it.
+    pub fn open_popup(&mut self, popup: Popup, first: &str, tx: &mut Tx) {
+        if self.popup.as_ref() == Some(&popup) {
+            self.popup = None;
         } else {
-            Some(popup)
-        };
+            self.popup = Some(popup);
+            tx.focus(first, tx.by_keys());
+        }
     }
 }

@@ -12,7 +12,7 @@ use super::dialogs::intro;
 use super::icons::*;
 use super::theme::*;
 use super::widgets::{close_button, danger_button, outline_button, pressable};
-use super::{popover, sheet};
+use super::{Metrics, popover, tall_sheet};
 use crate::capture_window::{CaptureWindow, Choice, Grip, Stage};
 use crate::gallery::{Dialog, Gallery};
 use crate::hud::clock;
@@ -22,7 +22,7 @@ const VIEW: (f32, f32) = (640.0, 360.0);
 const PANEL: f32 = 172.0;
 const HANDLE: f32 = 12.0;
 
-pub fn view(s: &Gallery, window: &CaptureWindow, cx: &mut Cx<Gallery>) -> El {
+pub fn view(s: &Gallery, window: &CaptureWindow, metrics: &Metrics, cx: &mut Cx<Gallery>) -> El {
     let live = s
         .live
         .as_ref()
@@ -78,22 +78,25 @@ pub fn view(s: &Gallery, window: &CaptureWindow, cx: &mut Cx<Gallery>) -> El {
             s.close_dialog(tx)
         }))
         .children(action);
-    sheet(980.0, 24.0)
-        .child(
-            el().pin(None, Some(20.0), Some(20.0), None)
-                .child(close_button(|s, tx| s.close_dialog(tx))),
-        )
-        .child(intro(
-            "LIVE CK3 PORTRAIT",
-            &format!("Capture {name}"),
-            Some(copy.into()),
-        ))
-        .child(el().h(23.0))
-        .child(hotkey_row(window, live.is_some()))
-        .child(seconds_row(window, busy))
-        .child(el().h(14.0))
-        .child(content)
-        .child(foot)
+    let close = el()
+        .pin(None, Some(20.0), Some(20.0), None)
+        .child(close_button(|s, tx| s.close_dialog(tx)));
+    let title = intro(
+        "LIVE CK3 PORTRAIT",
+        &format!("Capture {name}"),
+        Some(copy.into()),
+    );
+    let content = [
+        close,
+        title,
+        el().h(23.0),
+        hotkey_row(window, live.is_some()),
+        seconds_row(window, busy),
+        el().h(14.0),
+        content,
+        foot,
+    ];
+    tall_sheet(980.0, 24.0, metrics, content)
 }
 
 fn small(words: &str) -> El {
@@ -166,10 +169,12 @@ fn hotkey_row(window: &CaptureWindow, locked: bool) -> El {
         .justify_between()
         .radius(9.0);
     let label = format!("Recording hotkey: {chosen}");
-    let field = pressable(button, "capture-hotkey", label, move |s, _| {
-        change(s, &|window| {
-            window.choosing_hotkey = !window.choosing_hotkey
-        });
+    let (open, current) = (window.choosing_hotkey, format!("hotkey-{}", window.hotkey));
+    let field = pressable(button, "capture-hotkey", label, move |s, tx| {
+        change(s, &|window| window.choosing_hotkey = !open);
+        if !open {
+            tx.focus(current.as_str(), tx.by_keys());
+        }
     })
     .expanded(window.choosing_hotkey)
     .disabled(locked)
@@ -203,8 +208,11 @@ fn hotkey_row(window: &CaptureWindow, locked: bool) -> El {
                     .a11y_hidden(),
             )
         });
+        /* The field below it would shine through. */
         popover(174.0, 12.0)
+            .fill(rgb(0xf9f9fc))
             .role("listbox")
+            .focus_group()
             .padding(5.0)
             .anchored("capture-hotkey", Side::Bottom, Align::End, 5.0)
             .children(rows)

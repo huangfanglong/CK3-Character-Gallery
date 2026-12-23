@@ -201,6 +201,7 @@ pub struct Gallery {
     pub settings: Settings,
     /// False while another program holds the settings file.
     settings_loaded: bool,
+    next_settings_look: f64,
     last_export_folder: Option<PathBuf>,
 
     /// The open collection. In the view of all characters it follows the selection, so that
@@ -238,6 +239,7 @@ pub struct Gallery {
     pub wave: Option<f64>,
 
     pub portraits: PortraitCache,
+    crops: u64,
     /// The portrait that is being taken from the game.
     pub live: Option<LiveCapture>,
     pub(crate) captures: u64,
@@ -260,6 +262,7 @@ impl Gallery {
             warning: None,
             settings: Settings::default(),
             settings_loaded: false,
+            next_settings_look: 0.0,
             last_export_folder: None,
             open: String::new(),
             all: false,
@@ -287,6 +290,7 @@ impl Gallery {
             toasts: 0,
             wave: None,
             portraits: PortraitCache::default(),
+            crops: 0,
             live: None,
             captures: 0,
             hud: Hud::default(),
@@ -298,7 +302,7 @@ impl Gallery {
         }
     }
 
-    /// A sample stands in for an archive without characters. It can be looked at, not edited.
+    /// A sample stands in for an archive without characters. Nothing of it is ever saved.
     pub fn is_sample(&self) -> bool {
         self.own.is_some()
     }
@@ -343,5 +347,5 @@ pub fn poll(s: &mut Gallery, now: f64, tx: &mut Tx) -> bool {
         s.wave = None;
         changed = true;
     }
-    changed | s.poll_dock(now, tx)
+    changed | s.poll_settings(now, tx) | s.poll_dock(now, tx)
 }

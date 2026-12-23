@@ -42,7 +42,9 @@ fn lock(name: &[u16]) -> Option<HANDLE> {
     unsafe {
         let lock = CreateMutexW(null(), 0, name.as_ptr());
         if lock.is_null() {
-            /* The lock of a gallery that runs as administrator is out of reach for this one. */
+            /* The lock of a gallery that runs as administrator is out of reach for this one. Any
+            other reason, such as too little memory, says nothing about another gallery. Then
+            opening without a lock is better than never opening at all. */
             return (GetLastError() != ERROR_ACCESS_DENIED).then_some(lock);
         }
         if matches!(WaitForSingleObject(lock, 0), WAIT_OBJECT_0 | WAIT_ABANDONED) {

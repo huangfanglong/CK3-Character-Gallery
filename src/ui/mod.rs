@@ -19,13 +19,14 @@ pub mod theme;
 pub mod wave;
 pub mod widgets;
 
-use rune::{Color, Cx, El, Transition, col, el, row, text};
+use rune::{Color, Cx, El, ScrollSpec, Transition, col, el, row, text};
 
 use crate::gallery::{Dialog, Gallery, Popup, ToastKind};
 use icons::{CHECK, icon};
 use theme::*;
 
 pub const TITLE_BAR: f32 = 36.0;
+const SHEET_RADIUS: f32 = 22.0;
 
 /// The sizes that depend on how large the window is.
 #[derive(Clone, Copy)]
@@ -105,9 +106,9 @@ pub fn view(s: &Gallery, cx: &mut Cx<Gallery>) -> El {
         }))
         .children(s.dialog.as_ref().map(|dialog| {
             let sheet = match dialog {
-                Dialog::Appearance(edited) => appearance::view(s, edited),
-                Dialog::Capture(window) => capture::view(s, window, cx),
-                Dialog::Crop(session) => crop::view(session),
+                Dialog::Appearance(edited) => appearance::view(s, edited, &metrics),
+                Dialog::Capture(window) => capture::view(s, window, &metrics, cx),
+                Dialog::Crop(session) => crop::view(session, &metrics),
                 Dialog::Dna {
                     character,
                     text,
@@ -177,12 +178,34 @@ pub fn sheet(width: f32, padding: f32) -> El {
     col()
         .w(width)
         .padding(padding)
-        .radius(22.0)
+        .radius(SHEET_RADIUS)
         .fill(rgba(0xf9f9fc, 0.98))
         .border(1.0, rgba(0xffffff, 0.88))
         .box_shadow(shadow(28.0, 90.0, rgba(0x221d34, 0.24)))
         .box_shadow(inner_ring(1.0, rgba(0x1c1d24, 0.025)))
         .modal_tx(false, |s: &mut Gallery, tx| s.close_dialog(tx))
+}
+
+/// A dialog that can need more room than a small window has. It stays below the title bar and
+/// scrolls.
+pub fn tall_sheet(
+    width: f32,
+    padding: f32,
+    metrics: &Metrics,
+    content: impl IntoIterator<Item = El>,
+) -> El {
+    let page = col()
+        .key("sheet")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .padding(padding)
+        .scroll(ScrollSpec::default())
+        .children(content);
+    let page = widgets::slim_scroll_bar(page).clip_rounded(SHEET_RADIUS);
+    sheet(width, 0.0)
+        .max_h(metrics.height - 2.0 * (TITLE_BAR + 8.0))
+        .child(page)
 }
 
 /// The surface of menus and panels.

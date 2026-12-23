@@ -24,6 +24,6 @@ mod win;
 pub use cursor::{CursorGuard, Guard};
 pub use frame::Frame;
 pub use grabber::{GameWindow, Grabber, game_windows};
-pub use monitor::{Game, Monitor};
+pub use monitor::{Game, Monitor, window_and_picture};
 pub use preview::{Preview, Shown};
 pub use recorder::{Event, Recorder};

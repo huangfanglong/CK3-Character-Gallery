@@ -190,11 +190,41 @@ fn a_cancelled_frame_leaves_nothing_behind() {
     test.rt.click("dialog-confirm");
     test.rt.update(|s, tx| s.close_dialog(tx));
     /* The gallery only hears of the finished file with its next frame. */
+    let start = Instant::now();
     while files(test.s()) == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "nothing was saved"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
     test.until("the file is gone", |s| files(s) == 0);
     assert!(test.s().character("m").unwrap().images.is_empty());
+}
+
+/// Framing a long moving picture takes a while.
+#[test]
+fn a_cancelled_frame_is_not_mistaken_for_the_next_one() {
+    let mut test = Test::open(&court());
+    let plain = |level: u8| Source::Still {
+        rgba: [level, level, level, 255].repeat(600 * 600).into(),
+        width: 600,
+        height: 600,
+    };
+    test.rt.update(move |s, tx| {
+        s.start_crop(plain(40), "m".into());
+        s.save_crop(tx);
+        s.close_dialog(tx);
+        s.start_crop(plain(220), "m".into());
+        s.save_crop(tx);
+    });
+    test.says("Clipboard portrait added.");
+    test.until("the first one is gone", |s| files(s) == 1);
+    let images = images(&test, "m");
+    let Ok(Source::Still { rgba, .. }) = Source::read_file(&images[0]) else {
+        panic!("the portrait cannot be read");
+    };
+    assert_eq!((images.len(), rgba[0]), (1, 220));
 }
 
 #[test]

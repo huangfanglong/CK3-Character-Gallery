@@ -374,6 +374,26 @@ fn damaged_characters_do_not_make_the_archive_unreadable() {
     );
 }
 
+/// JavaScript reads these numbers as infinite and saves them as `null`.
+#[test]
+fn numbers_that_are_too_large_do_not_make_the_archive_unreadable() {
+    let folder = TestFolder::new();
+    let opened = open_text(
+        &folder,
+        r#"[{ "name": "Court 1e400", "size": -9e308, "characters": [{ "id": "a", "name": "\"1e400",
+             "note": "1e999 \ud83d", "modified": 1e400, "odd": [1e309,1e308, 5] }] }]"#,
+    );
+    assert_eq!(opened.warning, None);
+    let collection = &opened.collections[0];
+    let character = &collection.characters[0];
+    assert_eq!(collection.name, "Court 1e400");
+    assert_eq!(collection.extra["size"], json!(null));
+    assert_eq!(character.name, "\"1e400");
+    assert_eq!(character.note, "1e999 \u{fffd}");
+    assert_eq!(character.modified, None);
+    assert_eq!(character.extra["odd"], json!([null, 1e308, 5]));
+}
+
 #[test]
 fn records_that_share_an_id_are_separated() {
     let folder = TestFolder::new();
