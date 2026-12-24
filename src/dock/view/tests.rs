@@ -277,6 +277,39 @@ fn the_gallery_knows_where_the_dock_is() {
 }
 
 #[test]
+fn everything_fits_into_the_bar_also_with_undo() {
+    let mut screen = Screen::new();
+    screen.point_at(352.0, 3.0);
+    let mut place_of_the_menu = |applied: Option<Applied>| {
+        let state = DockState {
+            can_add: true,
+            collection: "The Baltic Court".into(),
+            link: Some(LinkState {
+                target: Some("Eleanor".into()),
+                source: Some("Base64 clipboard DNA".into()),
+                applied,
+            }),
+            ..Default::default()
+        };
+        screen
+            .dock
+            .update(move |view, tx| view.receive(state, 1920.0, 0.0, tx));
+        for _ in 0..60 {
+            screen.dock.frame(1.0 / 60.0);
+        }
+        assert!(screen.dock.find("apply").is_some());
+        screen.dock.find("dock-menu").unwrap()
+    };
+    let without = place_of_the_menu(None);
+    let with = place_of_the_menu(Some(Applied {
+        id: 0,
+        name: "Eleanor".into(),
+        undo_until: archive::now() + 15_000,
+    }));
+    assert_eq!(with, without);
+}
+
+#[test]
 fn a_pointer_thrown_against_the_edge_of_the_screen_unfolds_the_dock() {
     let mut screen = Screen::lifted(500.0);
     assert_eq!(screen.outline(), [[211.0, 0.0, 282.0, 9.0]]);

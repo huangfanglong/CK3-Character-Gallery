@@ -1,6 +1,7 @@
 //! What the gallery looks like. The view only reads the state; every action is one of its methods.
 
 mod appearance;
+pub mod aurora;
 mod capture;
 mod card;
 mod chrome;

@@ -17,6 +17,7 @@ use super::{Applied, Command, DockState, LinkState, Panel};
 use crate::gallery::Gallery;
 use crate::hud::{clock, pulsing};
 use crate::live::Phase;
+use crate::ui::aurora;
 use crate::ui::icons::*;
 use crate::ui::theme::*;
 use crate::windows::settle_overlay;
@@ -27,6 +28,8 @@ const RESTING: f32 = 6.0;
 /// The strip is too thin to be found with the pointer, so a little more reacts to it.
 const REACH: f32 = 8.0;
 const WAVE_SECONDS: f64 = 0.3;
+/// The height of the round buttons.
+const PILL: f32 = 34.0;
 const DARK_TEXT: u32 = 0x62636f;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -607,8 +610,11 @@ fn bar(view: &DockView, cx: &mut Cx<DockView>) -> El {
     } else {
         state.collection.as_str()
     };
+    /* With Undo, there is only as much room for the name as the buttons leave. */
     let destination = row()
         .max_w(if undo.is_some() { 96.0 } else { 180.0 })
+        .min_w(0.0)
+        .shrink()
         .h(36.0)
         .px(10.0)
         .gap(8.0)
@@ -640,7 +646,6 @@ fn bar(view: &DockView, cx: &mut Cx<DockView>) -> El {
         &PLUS,
         "Quick add",
         ready && state.can_add,
-        false,
         |view, tx| {
             view.send(Command::QuickAdd, tx);
         },
@@ -663,7 +668,7 @@ fn bar(view: &DockView, cx: &mut Cx<DockView>) -> El {
         .child(
             row()
                 .pl(5.0)
-                .pr(8.0)
+                .pr(if undo.is_some() { 2.0 } else { 8.0 })
                 .gap(8.0)
                 .items_center()
                 .child(seal)
@@ -673,7 +678,7 @@ fn bar(view: &DockView, cx: &mut Cx<DockView>) -> El {
         .child(divider())
         .child(add)
         .children(
-            link.map(|link| link_buttons(link, ready))
+            link.map(|link| link_buttons(link, ready, !cx.is_reduced_motion()))
                 .into_iter()
                 .flatten(),
         )
@@ -692,7 +697,7 @@ fn bar(view: &DockView, cx: &mut Cx<DockView>) -> El {
         ))
 }
 
-fn link_buttons(link: &LinkState, ready: bool) -> Vec<El> {
+fn link_buttons(link: &LinkState, ready: bool, moves: bool) -> Vec<El> {
     let target = link.target.as_deref();
     let import_help = match target {
         Some(name) => format!("Import persistent DNA from {name}"),
@@ -707,20 +712,27 @@ fn link_buttons(link: &LinkState, ready: bool) -> Vec<El> {
         (Some(name), Some(source)) => format!("Apply {source} to {name} in CK3"),
     };
     let can_import = ready && target.is_some();
-    let import = prism(
+    /* Apply is ahead, so that the two never look the same. */
+    let light = |on: bool, ahead| on.then(|| aurora::light(PILL, ahead, moves));
+    let import = pill(
         "import",
         &DOWNLOAD,
         "Import",
-        can_import,
-        false,
+        light(can_import, 0.0),
         |view, tx| {
             view.send(Command::Import, tx);
         },
     );
     let can_apply = can_import && link.source.is_some();
-    let apply = prism("apply", &APPLY, "Apply", can_apply, true, |view, tx| {
-        view.send(Command::Apply, tx);
-    });
+    let apply = pill(
+        "apply",
+        &APPLY,
+        "Apply",
+        light(can_apply, 5.3),
+        |view, tx| {
+            view.send(Command::Apply, tx);
+        },
+    );
     vec![divider(), import.help(import_help), apply.help(apply_help)]
 }
 
@@ -743,15 +755,32 @@ fn undo_button(applied: &Applied, time: i64, ready: bool) -> El {
     ))
 }
 
+/// A round button that is full of light while it can be used.
+fn pill(key: &str, shape: &'static Icon, label: &str, light: Option<El>, press: Press) -> El {
+    let on = light.is_some();
+    let color = rgb(if on { 0x10131a } else { DARK_TEXT });
+    let button = row().h(PILL).px(11.0).gap(6.0).center().radius(PILL / 2.0);
+    let button = usable(pressable(button, key, label, press), on);
+    let button = match light {
+        Some(light) => button
+            .press_scale(0.97)
+            .box_shadow(shadow(3.0, 10.0, rgba(0x0a73fd, 0.16)))
+            .child(light.key("light"))
+            .child(aurora::more_light(PILL).key("more-light")),
+        None => button.fill(rgb(0xf2f1f6)).border(1.0, line()),
+    };
+    /* The keys keep Rune from taking one part for another when the light goes on or off. */
+    button.child(icon(shape, 16.0, color).key("icon")).child(
+        text(label)
+            .key("label")
+            .font(font(CONTROL, 680.0))
+            .color(color)
+            .a11y_hidden(),
+    )
+}
+
 /// A button with a border in turning colors while it can be used.
-fn prism(
-    key: &str,
-    shape: &'static Icon,
-    label: &str,
-    on: bool,
-    is_dark: bool,
-    press: Press,
-) -> El {
+fn prism(key: &str, shape: &'static Icon, label: &str, on: bool, press: Press) -> El {
     const COLORS: [(f32, u32); 7] = [
         (0.0, 0x9d84ff),
         (0.18, 0x61d5ed),
@@ -761,16 +790,8 @@ fn prism(
         (0.84, 0xa88afa),
         (1.0, 0x9d84ff),
     ];
-    let color = match (on, is_dark) {
-        (true, true) => Color::WHITE,
-        (true, false) => rgb(0x393149),
-        (false, _) => rgb(DARK_TEXT),
-    };
-    let (fill, lit) = if is_dark {
-        (rgb(0x292531), rgb(0x3a304b))
-    } else {
-        (rgba(0xf9f8ff, 0.97), rgb(0xf1edff))
-    };
+    let color = rgb(if on { 0x393149 } else { DARK_TEXT });
+    let (fill, lit) = (rgba(0xf9f8ff, 0.97), rgb(0xf1edff));
     let face = row()
         .h(32.0)
         .px(9.0)

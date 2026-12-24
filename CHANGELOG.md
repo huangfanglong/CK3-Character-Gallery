@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - New live portraits are saved as MP4 instead of WebM. Your existing ones still play. Version 4 and older cannot show the new ones, also not in an exported collection.
 - Large collections show all of their characters right away instead of 48 at a time.
 - When a recording reaches the 25-second limit, the best match found so far is used for a smooth loop.
+- New visual effects: **Import** and **Apply** in the game dock are now glass pills with moving colors. They hold still when animations are turned off in Windows.
 
 ### Added
 - The licenses of the app and of the libraries and fonts in it, under **Help -> Licenses**.
