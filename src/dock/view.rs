@@ -17,9 +17,9 @@ use super::{Applied, Command, DockState, LinkState, Panel};
 use crate::gallery::Gallery;
 use crate::hud::{clock, pulsing};
 use crate::live::Phase;
-use crate::ui::aurora;
 use crate::ui::icons::*;
 use crate::ui::theme::*;
+use crate::ui::{aurora, halo};
 use crate::windows::settle_overlay;
 
 /// The height of the bar, and of the strip that is left of it while nobody uses it.
@@ -641,11 +641,14 @@ fn bar(view: &DockView, cx: &mut Cx<DockView>) -> El {
     } else {
         "Copy persistent or Base64 DNA in CK3 to use Quick add"
     };
-    let add = prism(
+    let moves = !cx.is_reduced_motion();
+    let add = pill(
         "quick-add",
         &PLUS,
         "Quick add",
+        Light::Halo,
         ready && state.can_add,
+        moves,
         |view, tx| {
             view.send(Command::QuickAdd, tx);
         },
@@ -678,7 +681,7 @@ fn bar(view: &DockView, cx: &mut Cx<DockView>) -> El {
         .child(divider())
         .child(add)
         .children(
-            link.map(|link| link_buttons(link, ready, !cx.is_reduced_motion()))
+            link.map(|link| link_buttons(link, ready, moves))
                 .into_iter()
                 .flatten(),
         )
@@ -712,13 +715,13 @@ fn link_buttons(link: &LinkState, ready: bool, moves: bool) -> Vec<El> {
         (Some(name), Some(source)) => format!("Apply {source} to {name} in CK3"),
     };
     let can_import = ready && target.is_some();
-    /* Apply is ahead, so that the two never look the same. */
-    let light = |on: bool, ahead| on.then(|| aurora::light(PILL, ahead, moves));
     let import = pill(
         "import",
         &DOWNLOAD,
         "Import",
-        light(can_import, 0.0),
+        Light::Aurora { ahead: 0.0 },
+        can_import,
+        moves,
         |view, tx| {
             view.send(Command::Import, tx);
         },
@@ -728,7 +731,9 @@ fn link_buttons(link: &LinkState, ready: bool, moves: bool) -> Vec<El> {
         "apply",
         &APPLY,
         "Apply",
-        light(can_apply, 5.3),
+        Light::Aurora { ahead: 5.3 },
+        can_apply,
+        moves,
         |view, tx| {
             view.send(Command::Apply, tx);
         },
@@ -755,72 +760,65 @@ fn undo_button(applied: &Applied, time: i64, ready: bool) -> El {
     ))
 }
 
-/// A round button that is full of light while it can be used.
-fn pill(key: &str, shape: &'static Icon, label: &str, light: Option<El>, press: Press) -> El {
-    let on = light.is_some();
-    let color = rgb(if on { 0x10131a } else { DARK_TEXT });
-    let button = row().h(PILL).px(11.0).gap(6.0).center().radius(PILL / 2.0);
-    let button = usable(pressable(button, key, label, press), on);
-    let button = match light {
-        Some(light) => button
-            .press_scale(0.97)
-            .box_shadow(shadow(3.0, 10.0, rgba(0x0a73fd, 0.16)))
-            .child(light.key("light"))
-            .child(aurora::more_light(PILL).key("more-light")),
-        None => button.fill(rgb(0xf2f1f6)).border(1.0, line()),
-    };
-    /* The keys keep Rune from taking one part for another when the light goes on or off. */
-    button.child(icon(shape, 16.0, color).key("icon")).child(
-        text(label)
-            .key("label")
-            .font(font(CONTROL, 680.0))
-            .color(color)
-            .a11y_hidden(),
-    )
+/// The light in a round button.
+#[derive(Clone, Copy)]
+enum Light {
+    /// Two of them never look the same if one is ahead, in seconds.
+    Aurora {
+        ahead: f32,
+    },
+    Halo,
 }
 
-/// A button with a border in turning colors while it can be used.
-fn prism(key: &str, shape: &'static Icon, label: &str, on: bool, press: Press) -> El {
-    const COLORS: [(f32, u32); 7] = [
-        (0.0, 0x9d84ff),
-        (0.18, 0x61d5ed),
-        (0.34, 0x8ce0c2),
-        (0.5, 0xf0cf8a),
-        (0.67, 0xed96be),
-        (0.84, 0xa88afa),
-        (1.0, 0x9d84ff),
-    ];
-    let color = rgb(if on { 0x393149 } else { DARK_TEXT });
-    let (fill, lit) = (rgba(0xf9f8ff, 0.97), rgb(0xf1edff));
-    let face = row()
-        .h(32.0)
-        .px(9.0)
+/// A round button that is full of light while it can be used.
+fn pill(
+    key: &str,
+    shape: &'static Icon,
+    label: &str,
+    light: Light,
+    on: bool,
+    moves: bool,
+    press: Press,
+) -> El {
+    /* The ring around the halo needs room as well. */
+    let (padding, words) = match light {
+        Light::Aurora { .. } => (11.0, rgb(0x10131a)),
+        Light::Halo => (14.0, Color::WHITE),
+    };
+    let color = if on { words } else { rgb(DARK_TEXT) };
+    let button = row()
+        .h(PILL)
+        .px(padding)
         .gap(6.0)
         .center()
-        .radius(10.0)
-        .fill(if on { fill } else { rgb(0xf2f1f6) })
-        .group_fill(if on { lit } else { rgb(0xf2f1f6) })
-        .child(icon(shape, 16.0, color))
-        .child(
-            text(label)
-                .font(font(CONTROL, 680.0))
-                .color(color)
-                .a11y_hidden(),
-        );
-    let button = usable(
-        pressable(row().padding(1.0).radius(11.0), key, label, press),
-        on,
-    );
-    if !on {
-        return button.border(1.0, line()).child(face);
+        .radius(PILL / 2.0)
+        .press_scale(0.97);
+    let button = usable(pressable(button, key, label, press), on);
+    let button = match light {
+        _ if !on => button.fill(rgb(0xf2f1f6)).border(1.0, line()),
+        Light::Aurora { ahead } => button
+            .box_shadow(shadow(3.0, 10.0, rgba(0x0a73fd, 0.16)))
+            .child(aurora::light(PILL, ahead, moves).key("light"))
+            .child(aurora::more_light(PILL).key("more-light")),
+        Light::Halo => button
+            .child(halo::more_light(PILL).key("more-light"))
+            .child(halo::light(PILL, moves).key("light")),
+    };
+    /* The keys keep Rune from taking one part for another when the light goes on or off. */
+    let shape = icon(shape, 16.0, color).key("icon");
+    let words = text(label)
+        .key("label")
+        .font(font(CONTROL, 680.0))
+        .color(color)
+        .a11y_hidden();
+    if on && matches!(light, Light::Halo) {
+        /* White is hard to read on this light blue without something darker around it. */
+        let shade = rgb(0x07306e);
+        return button
+            .child(shape.drop_shadow(0.0, 0.5, 2.0, shade))
+            .child(words.text_shadow(0.0, 0.5, 2.0, shade));
     }
-    let colors = COLORS.map(|(at, color)| (at, rgb(color)));
-    button
-        .conic_gradient([0.5, 0.5], 0.0, colors)
-        .looping(rune::LoopSpec::conic_angle(4.0))
-        .press_scale(0.97)
-        .box_shadow(shadow(3.0, 10.0, rgba(0x5c41ab, 0.14)))
-        .child(face)
+    button.child(shape).child(words)
 }
 
 fn body() -> El {
