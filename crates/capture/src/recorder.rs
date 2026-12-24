@@ -531,6 +531,23 @@ mod tests {
         }
     }
 
+    /// Waits until this many more pictures were taken, however long this computer needs for them.
+    /// Those of GitHub need several times as long as others.
+    fn wait_for_pictures(recorder: &Recorder, count: usize) {
+        let mut last = recorder.picture().expect("the first picture was taken");
+        for _ in 0..count {
+            let start = Instant::now();
+            last = loop {
+                let picture = recorder.picture().unwrap();
+                if !Arc::ptr_eq(&picture, &last) {
+                    break picture;
+                }
+                assert!(start.elapsed() < PATIENCE, "no more pictures");
+                thread::sleep(Duration::from_millis(1));
+            };
+        }
+    }
+
     /// The recorder ends its thread, and with it the channel, after the last event.
     fn has_ended(events: &Receiver<Event>) -> bool {
         events.recv_timeout(PATIENCE) == Err(RecvTimeoutError::Disconnected)
@@ -544,7 +561,7 @@ mod tests {
         };
         let picture = recorder.picture().expect("the first picture was taken");
         assert_eq!((picture.width, picture.height), (450, 450));
-        thread::sleep(Duration::from_millis(700));
+        wait_for_pictures(&recorder, 30);
         recorder.press();
         let next = || events.recv_timeout(PATIENCE).unwrap();
         let Event::Searching { until } = next() else {
@@ -552,7 +569,7 @@ mod tests {
         };
         let length = until - started;
         assert!(
-            (1_700..10_000).contains(&length),
+            (2_100..=25_000).contains(&length),
             "it ends after {length} ms"
         );
         assert_eq!(next(), Event::Saving);
@@ -566,7 +583,9 @@ mod tests {
         let end = |picture: &Stored| picture.time + picture.duration;
         assert!(stored.windows(2).all(|pair| end(&pair[0]) == pair[1].time));
         let seconds = end(stored.last().unwrap()) as f64 / 1e7;
-        assert!((0.7..10.0).contains(&seconds), "{seconds} seconds");
+        // The loop leaves out the first few pictures, but at least 24 always remain.
+        let longest = length as f64 / 1e3;
+        assert!((0.7..longest).contains(&seconds), "{seconds} seconds");
 
         let shown = player::shown(&video);
         assert_eq!(shown.len(), stored.len());
@@ -594,7 +613,7 @@ mod tests {
         let Some((recorder, events, _)) = start(&window) else {
             return;
         };
-        thread::sleep(Duration::from_millis(1_300));
+        wait_for_pictures(&recorder, 40);
         recorder.press();
         let video = events.iter().find_map(|event| match event {
             Event::Finished(video) => Some(video),

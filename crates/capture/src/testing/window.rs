@@ -81,6 +81,7 @@ pub fn corners(painter: &Painter) {
     }
 }
 
+/// Windows makes no window larger than the screen, which has only 1024 x 768 pixels on GitHub.
 pub struct TestWindow {
     pub hwnd: isize,
     actions: Sender<Action>,

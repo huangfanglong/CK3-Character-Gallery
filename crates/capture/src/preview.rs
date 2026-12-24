@@ -171,8 +171,8 @@ mod tests {
         assert!(picture.pixels.starts_with(&CORNERS[0]));
         assert!(picture.pixels.ends_with(&CORNERS[3]));
 
-        window.resize(500, 1000);
-        let picture = wait_for((500, 1000), &shown).frame;
+        window.resize(300, 600);
+        let picture = wait_for((300, 600), &shown).frame;
         assert_eq!((picture.width, picture.height), (200, 400));
 
         // Nothing comes while the window is minimized, and that is no error either.
@@ -181,7 +181,7 @@ mod tests {
         let end = (0..20).find_map(|_| shown.recv_timeout(quiet).err());
         assert_eq!(end, Some(RecvTimeoutError::Timeout));
         window.run(|hwnd| unsafe { ShowWindow(hwnd, SW_RESTORE) });
-        wait_for((500, 1000), &shown);
+        wait_for((300, 600), &shown);
 
         window.close();
         let error = loop {
