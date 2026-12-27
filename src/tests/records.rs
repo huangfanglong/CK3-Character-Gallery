@@ -206,6 +206,35 @@ fn dna_is_copied_with_the_keyboard_and_the_button() {
 }
 
 #[test]
+fn the_wave_after_copying_starts_at_once_and_ends() {
+    let copy_dna = |test: &mut Test| {
+        test.ctrl('c');
+        let copy = test.rt.take_copy_request().unwrap();
+        test.rt.complete_copy(copy.id().unwrap(), Ok(()));
+        test.until("the wave runs", |s| s.wave.is_some());
+    };
+    let mut test = Test::open(&court());
+    test.click("card-a");
+    /* The clock of shaders stands still during a minute in which nothing moves. */
+    test.rt.frame_after_gap(60.0);
+    copy_dna(&mut test);
+    let age = test.rt.t - test.s().wave.unwrap().started;
+    assert!((0.0..1.0).contains(&age), "the wave is {age} seconds old");
+    for _ in 0..4 {
+        test.frames();
+    }
+    assert!(test.s().wave.is_none());
+
+    /* It also ends when the window was covered meanwhile, and with its character. */
+    copy_dna(&mut test);
+    test.rt.frame_after_gap(4.0);
+    assert!(test.s().wave.is_none());
+    copy_dna(&mut test);
+    test.press(Key::Right);
+    assert!(test.s().wave.is_none());
+}
+
+#[test]
 fn colors_are_previewed_mixed_and_saved() {
     let mut test = Test::open(&court());
     test.click("card-a");

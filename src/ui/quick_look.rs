@@ -25,6 +25,7 @@ pub fn view(
     s: &Gallery,
     character: &Character,
     metrics: &Metrics,
+    is_still: bool,
     press: impl Fn(&mut Gallery, PointerButton, PointerEvent, &mut Tx) + 'static,
 ) -> El {
     let sheet = col()
@@ -65,10 +66,7 @@ pub fn view(
                 }),
         ))
         .child(footer());
-    let sheet = match s.wave {
-        Some(started) => sheet.shader(wave::effect(started)),
-        None => sheet,
-    };
+    let sheet = wave::layers(sheet, s.wave.filter(|_| !is_still));
     let shadowed = col()
         .h_full()
         .radius(24.0)

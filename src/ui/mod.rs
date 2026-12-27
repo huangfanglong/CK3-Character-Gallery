@@ -81,6 +81,7 @@ pub fn view(s: &Gallery, cx: &mut Cx<Gallery>) -> El {
     cx.focus_ring(3.0, 3.0, rgba(0x6c5ce7, 0.32));
     s.portraits.next_round();
     let metrics = Metrics::new(cx);
+    let is_still = cx.is_reduced_motion();
     let shell = row()
         .key("shell")
         .w_full()
@@ -97,8 +98,9 @@ pub fn view(s: &Gallery, cx: &mut Cx<Gallery>) -> El {
         .child(chrome::bar(s))
         .child(shell)
         .children(
-            s.selected_character()
-                .map(|character| quick_look::view(s, character, &metrics, press_outside(cx))),
+            s.selected_character().map(|character| {
+                quick_look::view(s, character, &metrics, is_still, press_outside(cx))
+            }),
         )
         .children(s.popup.as_ref().map(|popup| match popup {
             Popup::Menu(menu) => chrome::menu(s, *menu),

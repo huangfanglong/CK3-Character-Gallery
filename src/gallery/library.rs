@@ -6,6 +6,7 @@ use archive::{Character, Collection, SortMode};
 use rune::{PointerPress, Tx};
 
 use super::{ContextTarget, Focus, Gallery, Popup, QuickTab, TitleField};
+use crate::ui::wave;
 use crate::windows::compare_names;
 
 /// Where a character is: the collection and the position in it.
@@ -179,6 +180,10 @@ impl Gallery {
             };
         }
         self.selected = id;
+        self.wave = None;
+        if self.selected.is_some() {
+            wave::prepare(tx);
+        }
         self.focus = Focus::Character;
         self.variant = None;
         self.quick_tab = QuickTab::Overview;

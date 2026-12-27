@@ -91,6 +91,10 @@ fn collect(project: &Path) -> Result<String, String> {
         &project.join("assets/MANROPE-LICENSE.txt"),
         "Manrope".into(),
     )?;
+    add(
+        &project.join("assets/DISTORTION-WAVES-LICENSE.txt"),
+        "distortion-waves 0.1.0".into(),
+    )?;
     for package in &packages {
         let files = license_files(package);
         if files.is_empty() {

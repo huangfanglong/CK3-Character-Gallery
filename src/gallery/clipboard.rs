@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use rune::{ClipboardContent, TextEdit, Tx};
 
 use super::{Dialog, Gallery, Source};
+use crate::ui::wave::Wave;
 
 fn is_picture(path: &Path) -> bool {
     let types = ["png", "jpg", "jpeg", "bmp", "gif", "webp"];
@@ -164,10 +165,7 @@ impl Gallery {
             if copied.is_err() {
                 return s.inform("DNA could not be copied to the clipboard.", tx);
             }
-            s.wave = Some(tx.clock());
-            tx.wake_after(std::time::Duration::from_secs_f64(
-                crate::ui::wave::SECONDS + 0.05,
-            ));
+            s.wave = Some(Wave::start(tx));
             s.done("DNA copied to clipboard.", tx);
         });
     }

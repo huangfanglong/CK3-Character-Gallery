@@ -33,7 +33,7 @@ use crate::capture_window::CaptureWindow;
 use crate::dock::Dock;
 use crate::hud::Hud;
 use crate::live::LiveCapture;
-use crate::ui::wave::SECONDS as WAVE_SECONDS;
+use crate::ui::wave::Wave;
 
 pub const TOAST_SECONDS: f64 = 3.5;
 
@@ -241,8 +241,8 @@ pub struct Gallery {
     pub dialog: Option<Dialog>,
     pub toast: Option<Toast>,
     toasts: u64,
-    /// When DNA was copied last, while the wave in Quick Look still runs.
-    pub wave: Option<f64>,
+    /// The wave in Quick Look after DNA was copied.
+    pub wave: Option<Wave>,
 
     pub portraits: PortraitCache,
     crops: u64,
@@ -349,7 +349,7 @@ pub fn poll(s: &mut Gallery, now: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    if s.wave.is_some_and(|started| now >= started + WAVE_SECONDS) {
+    if s.wave.is_some_and(|wave| wave.is_over(now)) {
         s.wave = None;
         changed = true;
     }
