@@ -1,6 +1,5 @@
 //! What the dock looks like, and what it does without asking the gallery.
 
-use std::f32::consts::PI;
 use std::mem::discriminant;
 use std::time::Duration;
 
@@ -18,6 +17,9 @@ use crate::gallery::Gallery;
 use crate::hud::{clock, pulsing};
 use crate::live::Phase;
 use crate::ui::icons::*;
+use crate::ui::ink::Flow;
+use crate::ui::moment::Moment;
+use crate::ui::splash::{self, Splash};
 use crate::ui::theme::*;
 use crate::ui::{aurora, halo};
 use crate::windows::settle_overlay;
@@ -27,10 +29,31 @@ const BAR: f32 = 48.0;
 const RESTING: f32 = 6.0;
 /// The strip is too thin to be found with the pointer, so a little more reacts to it.
 const REACH: f32 = 8.0;
-const WAVE_SECONDS: f64 = 0.3;
 /// The height of the round buttons.
 const PILL: f32 = 34.0;
 const DARK_TEXT: u32 = 0x62636f;
+/// How long one sees the drop of a click at least before the dock lights up, in seconds.
+const DROP_FIRST: f64 = 0.55;
+/// Stands for the end of work that is not done yet.
+const STILL_WORKING: f64 = 1e9;
+
+/// The round buttons, which are full of light while they can be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Round {
+    QuickAdd,
+    Import,
+    Apply,
+}
+
+/// A click on a round button, until the dock has lit up for it.
+struct Click {
+    button: Round,
+    splash: Splash,
+    /// Whether the gallery did what was asked.
+    is_done: bool,
+    /// The dock does not light up before.
+    light_from: f64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Open {
@@ -63,9 +86,12 @@ pub struct DockView {
     seconds: TextEdit,
     /// Whether a text field has the keyboard.
     editing: bool,
-    /// The change of DNA that was celebrated last, and until when.
-    waved: u64,
-    wave_ends: Option<f64>,
+    click: Option<Click>,
+    /// The change of DNA that the dock lit up for last.
+    applied: u64,
+    /// Where the round buttons are in the window, and how far their colors have moved on.
+    places: [[f32; 4]; 3],
+    flows: [Flow; 3],
     /// Whether the window has the right styles.
     settled: bool,
 }
@@ -104,8 +130,13 @@ impl DockView {
             named: 0,
             seconds: TextEdit::default(),
             editing: false,
-            waved: 0,
-            wave_ends: None,
+            click: None,
+            applied: 0,
+            places: Default::default(),
+            flows: [0.0, 0.0, 5.3].map(|ahead| Flow {
+                ahead,
+                ..Default::default()
+            }),
             settled: false,
         }
     }
@@ -139,17 +170,91 @@ impl DockView {
             self.seconds.replace_text(state.loop_seconds.to_string());
         }
         let applied = state.link.as_ref().and_then(|link| link.applied.as_ref());
-        if let Some(applied) = applied.filter(|applied| applied.id != self.waved) {
-            self.waved = applied.id;
-            self.wave_ends = Some(tx.clock() + WAVE_SECONDS);
-            tx.wake_after(Duration::from_secs_f64(WAVE_SECONDS));
-            self.tuck_away(tx);
+        let was_applied = applied.is_some_and(|applied| applied.id != self.applied);
+        self.applied = applied.map_or(self.applied, |applied| applied.id);
+        let is_draft = |panel: &Panel| matches!(panel, Panel::Draft { .. });
+        let was_added = is_draft(&state.panel) && !is_draft(&self.state.panel);
+        match &mut self.click {
+            Some(_) if matches!(state.panel, Panel::Error { .. }) => self.end_click(tx),
+            Some(click) if click.button == Round::Apply => click.is_done |= was_applied,
+            Some(click) => click.is_done |= was_added,
+            /* "Try again" was clicked, not the button itself. */
+            None if was_applied => {
+                self.click = Some(Click {
+                    button: Round::Apply,
+                    splash: Splash::default(),
+                    is_done: true,
+                    light_from: 0.0,
+                });
+            }
+            None => {}
         }
         let was_saved = matches!(self.state.panel, Panel::Success { .. });
         if was_saved && state.panel == Panel::Compact {
             self.tuck_away(tx);
         }
         self.state = state;
+        self.follow_click(tx.clock(), tx);
+    }
+
+    fn press_round(&mut self, button: Round, tx: &mut Tx) {
+        let [_, _, width, height] = self.places[button as usize];
+        let point = tx.press_point();
+        let command = match button {
+            Round::QuickAdd => Command::QuickAdd,
+            Round::Import => Command::Import,
+            Round::Apply => Command::Apply,
+        };
+        self.send(command, tx);
+        self.click = Some(Click {
+            button,
+            splash: Splash {
+                at: point.map_or([width / 2.0, height / 2.0], |point| [point.x, point.y]),
+                drop: Some(Moment::start(splash::DROP_SECONDS, tx)),
+                light: None,
+                is_blue: button == Round::QuickAdd,
+            },
+            is_done: false,
+            light_from: tx.clock() + DROP_FIRST,
+        });
+        tx.wake_after(Duration::from_secs_f64(DROP_FIRST));
+    }
+
+    /// Lights up the dock once the work for a click is done, and ends the click after that. True
+    /// when something on screen changed.
+    fn follow_click(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let Some(click) = &mut self.click else {
+            return false;
+        };
+        let is_over = match click.splash.light {
+            Some(light) => light.is_over(now),
+            None if click.is_done => {
+                let starts = now >= click.light_from;
+                if starts {
+                    click.splash.light = Some(Moment::start(splash::LIGHT_SECONDS, tx));
+                }
+                return starts;
+            }
+            /* The gallery may have had a reason to do nothing. */
+            None => !self.state.busy && click.splash.drop.is_none_or(|drop| drop.is_over(now)),
+        };
+        if is_over {
+            /* The way is free for the game again, unless the user went on in the dock. */
+            let was_applied = click.button == Round::Apply && click.is_done;
+            self.end_click(tx);
+            if was_applied && self.open.is_none() {
+                self.tuck_away(tx);
+            }
+        }
+        is_over
+    }
+
+    fn end_click(&mut self, tx: &mut Tx) {
+        if let Some(click) = self.click.take() {
+            let flow = &mut self.flows[click.button as usize];
+            *flow = click.flow(*flow, tx.t()).afterwards();
+            tx.animated();
+        }
     }
 
     /// The pointer does not have to leave for this.
@@ -164,11 +269,16 @@ impl DockView {
         self.open = None;
         self.hovered = false;
         self.editing = false;
+        self.end_click(tx);
         tx.blur();
     }
 
     fn revealed(&self) -> bool {
-        self.hovered || self.open.is_some() || self.editing || self.state.busy
+        self.hovered
+            || self.open.is_some()
+            || self.editing
+            || self.state.busy
+            || self.click.is_some()
     }
 
     /// Whether the dock shows more than its bar.
@@ -182,6 +292,7 @@ impl DockView {
 
     fn send(&mut self, command: Command, tx: &mut Tx) {
         self.open = None;
+        self.end_click(tx);
         self.stop_editing(tx);
         self.gallery
             .update(move |s, tx| s.dock_command(command, tx));
@@ -224,6 +335,21 @@ impl DockView {
             self.gallery.update(move |s, tx| {
                 s.dock_command(Command::SetLoopSeconds(seconds), tx);
             });
+        }
+    }
+}
+
+impl Click {
+    /// The colors of the button hurry from the click until its work is done, or until now.
+    fn flow(&self, flow: Flow, now: f64) -> Flow {
+        let Splash { drop, light, .. } = self.splash;
+        let hurry = drop.map(|drop| {
+            let ends = light.map_or(now, |light| light.started);
+            (drop.started as f32, (ends - drop.started) as f32)
+        });
+        Flow {
+            hurry: hurry.unwrap_or(flow.hurry),
+            ..flow
         }
     }
 }
@@ -416,7 +542,6 @@ pub fn dock_view(view: &DockView, cx: &mut Cx<DockView>) -> El {
         .w_full()
         .min_h(least)
         .clip_corners([0.0, 0.0, radius, radius])
-        .children(wave(view, cx))
         .children(handle)
         .children((!resting).then(|| bar(view, cx)))
         .children(expanded.then(|| {
@@ -448,16 +573,23 @@ pub fn dock_view(view: &DockView, cx: &mut Cx<DockView>) -> El {
             .size(width, view.lift)
             .hit()
     });
-    let shell = shell.child(content).children(above);
+    let light = view.click.as_ref().filter(|_| !cx.is_reduced_motion());
+    let light = light.map(|click| {
+        let [x, y, w, h] = view.places[click.button as usize];
+        let button = [x - left, y - view.lift, w, h];
+        click.splash.around((width, BAR), button).key("light")
+    });
+    let shell = shell.children(light).child(content).children(above);
     let reach = resting.then(|| {
         el().key("dock-reach")
             .absolute(left, 0.0)
             .size(width, REACH)
             .hit()
-            .on_hover_change(|view: &mut DockView, inside, _| {
+            .on_hover_change(|view: &mut DockView, inside, tx| {
                 if inside {
                     let_go_of_keyboard_unless(view.editing);
                     view.hovered = true;
+                    splash::prepare(tx);
                 }
             })
     });
@@ -531,27 +663,6 @@ impl DockView {
     }
 }
 
-/// Color that lights up in the dock once DNA was applied.
-fn wave(view: &DockView, cx: &Cx<DockView>) -> Option<El> {
-    if view.wave_ends.is_none() || cx.is_reduced_motion() {
-        return None;
-    }
-    let colors = [
-        (0.0, rgba(0x6c5ce7, 0.0)),
-        (0.3, rgba(0x61d5ed, 0.75)),
-        (0.5, rgba(0x8067f5, 0.9)),
-        (0.7, rgba(0xed96be, 0.65)),
-        (1.0, rgba(0x6c5ce7, 0.0)),
-    ];
-    let glow = el()
-        .key("wave")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
-    let glow = glow
-        .corners([0.0, 0.0, 16.0, 16.0])
-        .linear_gradient(PI / 2.0, colors);
-    Some(glow.transition(Transition::opacity()).inert())
-}
-
 /// Runs before every frame of the dock.
 pub fn poll(view: &mut DockView, now: f64, tx: &mut Tx) -> bool {
     view.settled = view.settled || settle_overlay(DOCK_TITLE);
@@ -561,11 +672,7 @@ pub fn poll(view: &mut DockView, now: f64, tx: &mut Tx) -> bool {
     if is_done {
         view.stop_editing(tx);
     }
-    let wave_is_over = view.wave_ends.is_some_and(|ends| now >= ends);
-    if wave_is_over {
-        view.wave_ends = None;
-    }
-    is_done || wave_is_over
+    view.follow_click(now, tx) || is_done
 }
 
 fn divider() -> El {
@@ -599,7 +706,9 @@ fn bar(view: &DockView, cx: &mut Cx<DockView>) -> El {
     let link = state.link.as_ref();
     let applied = link.and_then(|link| link.applied.as_ref());
     let time = cx.unix_ms();
-    let undo = applied.filter(|applied| applied.undo_until > time);
+    /* It would push Apply aside while the dock lights up around it. */
+    let applies = view.click.as_ref().map(|click| click.button) == Some(Round::Apply);
+    let undo = applied.filter(|applied| applied.undo_until > time && !applies);
     if undo.is_some() {
         cx.wake_at_unix(time - time.rem_euclid(500) + 500);
     }
@@ -642,18 +751,7 @@ fn bar(view: &DockView, cx: &mut Cx<DockView>) -> El {
         "Copy persistent or Base64 DNA in CK3 to use Quick add"
     };
     let moves = !cx.is_reduced_motion();
-    let add = pill(
-        "quick-add",
-        &PLUS,
-        "Quick add",
-        Light::Halo,
-        ready && state.can_add,
-        moves,
-        |view, tx| {
-            view.send(Command::QuickAdd, tx);
-        },
-    )
-    .help(add_help);
+    let add = round_button(view, Round::QuickAdd, ready && state.can_add, moves).help(add_help);
     let note = match &state.panel {
         Panel::Draft { imported: true, .. } => "Persistent DNA",
         Panel::Draft { .. } => "DNA copied",
@@ -681,7 +779,7 @@ fn bar(view: &DockView, cx: &mut Cx<DockView>) -> El {
         .child(divider())
         .child(add)
         .children(
-            link.map(|link| link_buttons(link, ready, moves))
+            link.map(|link| link_buttons(view, link, ready, moves))
                 .into_iter()
                 .flatten(),
         )
@@ -700,7 +798,7 @@ fn bar(view: &DockView, cx: &mut Cx<DockView>) -> El {
         ))
 }
 
-fn link_buttons(link: &LinkState, ready: bool, moves: bool) -> Vec<El> {
+fn link_buttons(view: &DockView, link: &LinkState, ready: bool, moves: bool) -> Vec<El> {
     let target = link.target.as_deref();
     let import_help = match target {
         Some(name) => format!("Import persistent DNA from {name}"),
@@ -715,29 +813,9 @@ fn link_buttons(link: &LinkState, ready: bool, moves: bool) -> Vec<El> {
         (Some(name), Some(source)) => format!("Apply {source} to {name} in CK3"),
     };
     let can_import = ready && target.is_some();
-    let import = pill(
-        "import",
-        &DOWNLOAD,
-        "Import",
-        Light::Aurora { ahead: 0.0 },
-        can_import,
-        moves,
-        |view, tx| {
-            view.send(Command::Import, tx);
-        },
-    );
     let can_apply = can_import && link.source.is_some();
-    let apply = pill(
-        "apply",
-        &APPLY,
-        "Apply",
-        Light::Aurora { ahead: 5.3 },
-        can_apply,
-        moves,
-        |view, tx| {
-            view.send(Command::Apply, tx);
-        },
-    );
+    let import = round_button(view, Round::Import, can_import, moves);
+    let apply = round_button(view, Round::Apply, can_apply, moves);
     vec![divider(), import.help(import_help), apply.help(apply_help)]
 }
 
@@ -760,65 +838,81 @@ fn undo_button(applied: &Applied, time: i64, ready: bool) -> El {
     ))
 }
 
-/// The light in a round button.
-#[derive(Clone, Copy)]
-enum Light {
-    /// Two of them never look the same if one is ahead, in seconds.
-    Aurora {
-        ahead: f32,
-    },
-    Halo,
-}
-
-/// A round button that is full of light while it can be used.
-fn pill(
-    key: &str,
-    shape: &'static Icon,
-    label: &str,
-    light: Light,
-    on: bool,
-    moves: bool,
-    press: Press,
-) -> El {
-    /* The ring around the halo needs room as well. */
-    let (padding, words) = match light {
-        Light::Aurora { .. } => (11.0, rgb(0x10131a)),
-        Light::Halo => (14.0, Color::WHITE),
+/// A round button. It is full of light while it can be used, and also while it works.
+fn round_button(view: &DockView, button: Round, on: bool, moves: bool) -> El {
+    let (key, shape, label) = match button {
+        Round::QuickAdd => ("quick-add", &PLUS, "Quick add"),
+        Round::Import => ("import", &DOWNLOAD, "Import"),
+        Round::Apply => ("apply", &APPLY, "Apply"),
     };
-    let color = if on { words } else { rgb(DARK_TEXT) };
-    let button = row()
+    let click = view.click.as_ref().filter(|click| click.button == button);
+    let lit = on || click.is_some();
+    let is_halo = button == Round::QuickAdd;
+    /* The ring around the halo needs room as well. */
+    let (padding, words) = if is_halo {
+        (14.0, Color::WHITE)
+    } else {
+        (11.0, rgb(0x10131a))
+    };
+    let color = if lit { words } else { rgb(DARK_TEXT) };
+    let element = row()
         .h(PILL)
         .px(padding)
         .gap(6.0)
         .center()
         .radius(PILL / 2.0)
-        .press_scale(0.97);
-    let button = usable(pressable(button, key, label, press), on);
-    let button = match light {
-        _ if !on => button.fill(rgb(0xf2f1f6)).border(1.0, line()),
-        Light::Aurora { ahead } => button
-            .box_shadow(shadow(3.0, 10.0, rgba(0x0a73fd, 0.16)))
-            .child(aurora::light(PILL, ahead, moves).key("light"))
-            .child(aurora::more_light(PILL).key("more-light")),
-        Light::Halo => button
+        .press_scale(0.95)
+        .press_group();
+    /* While it works, it only looks as if it could be used. */
+    let press = move |view: &mut DockView, tx: &mut Tx| {
+        if on {
+            view.press_round(button, tx);
+        }
+    };
+    let element = usable(pressable(element, key, label, press), lit)
+        .on_layout(move |view: &mut DockView, place| view.places[button as usize] = place);
+    let flow = view.flows[button as usize];
+    let flow = click.map_or(flow, |click| click.flow(flow, STILL_WORKING));
+    /* After a click, the light fades out if the button cannot be used then. */
+    let fading = |light: El| match click {
+        Some(_) => light.transition(Transition::opacity()),
+        None => light,
+    };
+    let element = if !lit {
+        element.fill(rgb(0xf2f1f6)).border(1.0, line())
+    } else if is_halo {
+        element
             .child(halo::more_light(PILL).key("more-light"))
-            .child(halo::light(PILL, moves).key("light")),
+            .child(fading(halo::light(PILL, flow, moves).key("light")))
+    } else {
+        element
+            .box_shadow(shadow(3.0, 10.0, rgba(0x0a73fd, 0.16)))
+            .child(fading(aurora::light(PILL, flow, moves).key("light")))
+            .child(aurora::more_light(PILL).key("more-light"))
     };
     /* The keys keep Rune from taking one part for another when the light goes on or off. */
-    let shape = icon(shape, 16.0, color).key("icon");
+    let pressed = lit.then(|| splash::pressed(PILL).key("pressed"));
+    let ink = click.filter(|_| moves);
+    let ink = ink.and_then(|click| click.splash.ink(PILL).map(|ink| ink.key("ink")));
+    let mark = match click {
+        Some(click) if click.splash.light.is_some() => icon(&DONE, 16.0, color).key("done"),
+        Some(_) if moves => splash::spinner(16.0, color).key("spinner"),
+        _ => icon(shape, 16.0, color).key("icon"),
+    };
     let words = text(label)
         .key("label")
         .font(font(CONTROL, 680.0))
         .color(color)
         .a11y_hidden();
-    if on && matches!(light, Light::Halo) {
+    let element = element.children(pressed).children(ink);
+    if lit && is_halo {
         /* White is hard to read on this light blue without something darker around it. */
         let shade = rgb(0x07306e);
-        return button
-            .child(shape.drop_shadow(0.0, 0.5, 2.0, shade))
+        return element
+            .child(mark.drop_shadow(0.0, 0.5, 2.0, shade))
             .child(words.text_shadow(0.0, 0.5, 2.0, shade));
     }
-    button.child(shape).child(words)
+    element.child(mark).child(words)
 }
 
 fn body() -> El {

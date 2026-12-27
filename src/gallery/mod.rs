@@ -33,7 +33,7 @@ use crate::capture_window::CaptureWindow;
 use crate::dock::Dock;
 use crate::hud::Hud;
 use crate::live::LiveCapture;
-use crate::ui::wave::Wave;
+use crate::ui::moment::Moment;
 
 pub const TOAST_SECONDS: f64 = 3.5;
 
@@ -242,7 +242,7 @@ pub struct Gallery {
     pub toast: Option<Toast>,
     toasts: u64,
     /// The wave in Quick Look after DNA was copied.
-    pub wave: Option<Wave>,
+    pub wave: Option<Moment>,
 
     pub portraits: PortraitCache,
     crops: u64,

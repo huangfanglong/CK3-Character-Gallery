@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Large collections show all of their characters right away instead of 48 at a time.
 - When a recording reaches the 25-second limit, the best match found so far is used for a smooth loop.
 - New visual effects: **Quick add**, **Import** and **Apply** in the game dock are now glass pills with moving colors. They hold still when animations are turned off in Windows.
+- A click on one of these buttons is now easy to see: a drop of color spreads in it, it stays lit while it works, and the dock lights up when it is done.
 
 ### Added
 - The licenses of the app and of the libraries and fonts in it, under **Help -> Licenses**.

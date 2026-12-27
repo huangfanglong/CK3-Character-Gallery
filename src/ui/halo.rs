@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use rune::{El, ElementShader, ShaderSpec, el};
 
-use super::ink;
+use super::ink::{self, Flow};
 use super::theme::{rgb, rgba, shadow};
 
 /// The pill from top to bottom. The shader has the same colors, this is for the moment before it is
@@ -20,7 +20,7 @@ const REACH: f32 = 0.3;
 /// Lengths are those of the design, in which the ring is 180 high and the pill 136. `rune_param(0)`
 /// is `REACH`. `rune_param(1)` is 0 for a still button and 1 for a moving one. Then the colors of
 /// the pill behave like ink in water, and the glow around it breathes. All of that repeats after
-/// 12 seconds.
+/// 12 seconds. The next three are its [`Flow`].
 const LIGHT: &str = r#"
 const SKY = vec3<f32>(0.604, 0.816, 1.0);
 const BLUE = vec3<f32>(0.290, 0.639, 1.0);
@@ -35,20 +35,10 @@ fn colors(place: f32) -> vec3<f32> {
     return mix(upper, MINT, clamp((place - 0.55) / 0.45, 0.0, 1.0));
 }
 
-// How far this is outside of a pill around the middle, or inside if it is negative.
-fn outside(at: vec2<f32>, half: vec2<f32>) -> f32 {
-    return length(vec2<f32>(max(abs(at.x) - half.x + half.y, 0.0), at.y)) - half.y;
-}
-
 // What is left of a blurred shape this far outside of its edge.
 fn blurred(outside: f32, blur: f32) -> f32 {
     let x = outside / (blur * 0.5);
     return 1.0 / (1.0 + exp(1.5976 * x + 0.0706 * x * x * x));
-}
-
-// How much of this pixel a shape covers whose edge is this far away.
-fn covered(outside: f32, pixels: f32) -> f32 {
-    return clamp(0.5 - outside * pixels, 0.0, 1.0);
 }
 
 // The color of the ink, as its place between the top and the bottom of the still pill.
@@ -73,6 +63,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
 
     let from_corner = (at + pill) / (2.0 * pill.y);
     var color = colors(from_corner.y);
+    let time = flowing(2u);
     var strength = 0.65;
     var reach = 48.0;
     if (rune_param(1u) == 1.0) {
@@ -80,10 +71,10 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
         let calm = 0.45 * smoothstep(0.0, 26.0, -outside(at, pill));
         color = vec3<f32>(0.0);
         for (var i = 0; i < 8; i += 1) {
-            let place = ink(from_corner + nearby(i), pill.x / pill.y, u_rune.time);
+            let place = ink(from_corner + nearby(i), pill.x / pill.y, time);
             color += colors(mix(place, 0.55, calm)) / 8.0;
         }
-        let breath = sin(6.28318 * u_rune.time / 4.0);
+        let breath = sin(6.28318 * time / 4.0);
         strength = 0.78 + 0.22 * breath;
         reach += 16.0 * breath;
     }
@@ -113,10 +104,10 @@ fn within(sides: f32, ends: f32) -> El {
 
 /// Fills a button of this height and the space around it. Without movement, it looks like the
 /// design.
-pub fn light(height: f32, moves: bool) -> El {
+pub fn light(height: f32, flow: Flow, moves: bool) -> El {
     let shader = ElementShader::new(&*HALO).uniform_f32(REACH);
     let shader = if moves {
-        shader.uniform_f32(1.0).with_clock()
+        flow.pass_to(shader.uniform_f32(1.0)).with_clock()
     } else {
         shader
     };

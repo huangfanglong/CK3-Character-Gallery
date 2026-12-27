@@ -58,6 +58,38 @@ impl Screen {
         self.settle();
     }
 
+    /// Shows this state for a while, without asking the gallery.
+    fn show(&mut self, state: DockState, seconds: f64) {
+        let lift = self.lift;
+        self.dock
+            .update(move |view, tx| view.receive(state, 1920.0, lift, tx));
+        self.wait(seconds);
+    }
+
+    fn wait(&mut self, seconds: f64) {
+        for _ in 0..(seconds * 60.0).round() as u32 {
+            self.dock.frame(1.0 / 60.0);
+        }
+    }
+
+    /// Clicks on a round button of an unfolded dock that shows this state.
+    fn click_round(&mut self, key: &str, state: DockState) {
+        self.point_at(352.0, 3.0);
+        self.show(state, 0.5);
+        self.tap(key);
+    }
+
+    /// Clicks without waiting for what the gallery says.
+    fn tap(&mut self, key: &str) {
+        let (x, y) = self.dock.find(key).unwrap();
+        self.dock.pointer_move(x, y);
+        self.wait(0.1);
+        self.dock.pointer_down(x, y);
+        self.dock.frame(1.0 / 60.0);
+        self.dock.pointer_up(x, y);
+        self.dock.frame(1.0 / 60.0);
+    }
+
     fn point_at(&mut self, x: f32, y: f32) {
         self.dock.pointer_move(x, y);
         self.settle();
@@ -276,37 +308,129 @@ fn the_gallery_knows_where_the_dock_is() {
     assert!((save + 17.0..save + 60.0).contains(&height));
 }
 
+/// All of the round buttons can be used. This is the number of the last change of DNA, if any.
+fn linked(applied: Option<u64>) -> DockState {
+    DockState {
+        can_add: true,
+        collection: "The Baltic Court".into(),
+        link: Some(LinkState {
+            target: Some("Eleanor".into()),
+            source: Some("Base64 clipboard DNA".into()),
+            applied: applied.map(|id| Applied {
+                id,
+                name: "Eleanor".into(),
+                undo_until: archive::now() + 15_000,
+            }),
+        }),
+        ..Default::default()
+    }
+}
+
+fn working() -> DockState {
+    DockState {
+        busy: true,
+        ..linked(None)
+    }
+}
+
 #[test]
 fn everything_fits_into_the_bar_also_with_undo() {
     let mut screen = Screen::new();
     screen.point_at(352.0, 3.0);
-    let mut place_of_the_menu = |applied: Option<Applied>| {
-        let state = DockState {
-            can_add: true,
-            collection: "The Baltic Court".into(),
-            link: Some(LinkState {
-                target: Some("Eleanor".into()),
-                source: Some("Base64 clipboard DNA".into()),
-                applied,
-            }),
-            ..Default::default()
-        };
-        screen
-            .dock
-            .update(move |view, tx| view.receive(state, 1920.0, 0.0, tx));
-        for _ in 0..60 {
-            screen.dock.frame(1.0 / 60.0);
-        }
+    let mut place_of_the_menu = |applied: Option<u64>| {
+        screen.show(linked(applied), 1.0);
         assert!(screen.dock.find("apply").is_some());
         screen.dock.find("dock-menu").unwrap()
     };
     let without = place_of_the_menu(None);
-    let with = place_of_the_menu(Some(Applied {
-        id: 0,
-        name: "Eleanor".into(),
-        undo_until: archive::now() + 15_000,
-    }));
-    assert_eq!(with, without);
+    assert_eq!(place_of_the_menu(Some(0)), without);
+}
+
+#[test]
+fn a_clicked_button_works_and_the_dock_lights_up_before_it_folds() {
+    let mut screen = Screen::new();
+    /* The clock of shaders stands still during a minute in which nothing moves. */
+    screen.dock.frame_after_gap(60.0);
+    screen.click_round("apply", linked(None));
+    let drop = |screen: &Screen| screen.dock.state.click.as_ref().unwrap().splash.drop;
+    let started = drop(&screen).unwrap().started;
+    let age = screen.dock.t - started;
+    assert!((0.0..0.1).contains(&age), "the drop is {age} seconds old");
+
+    /* It goes on without the pointer, and another click changes nothing. */
+    screen.show(working(), 0.3);
+    screen.tap("apply");
+    screen.dock.pointer_move(352.0, 300.0);
+    screen.wait(2.0);
+    assert!(screen.dock.find("spinner").is_some());
+    assert_eq!(drop(&screen).unwrap().started, started);
+
+    /* Undo would push the buttons aside while the dock lights up. */
+    screen.show(linked(Some(1)), 1.0);
+    assert!(screen.dock.find("done").is_some());
+    assert!(screen.dock.find("undo-apply").is_none());
+    screen.wait(0.5);
+    assert!(screen.dock.find("apply").is_none(), "the dock is folded");
+    screen.point_at(352.0, 3.0);
+    screen.show(linked(Some(1)), 0.5);
+    assert!(screen.dock.find("undo-apply").is_some());
+    assert!(screen.dock.find("done").is_none());
+}
+
+#[test]
+fn quick_work_waits_for_the_drop() {
+    let mut screen = Screen::new();
+    screen.click_round("apply", linked(None));
+    screen.show(linked(Some(1)), 0.3);
+    assert!(screen.dock.find("spinner").is_some());
+    screen.wait(0.4);
+    assert!(screen.dock.find("done").is_some());
+
+    /* Who goes on right away keeps the dock. */
+    screen.tap("import");
+    assert!(screen.dock.find("done").is_none());
+    assert!(screen.dock.find("undo-apply").is_some());
+    screen.wait(2.0);
+    assert!(screen.dock.find("import").is_some());
+}
+
+#[test]
+fn a_click_is_also_answered_without_animations() {
+    let mut screen = Screen::new();
+    screen.dock.set_system_reduced_motion(true);
+    screen.click_round("apply", linked(None));
+    screen.show(working(), 0.7);
+    assert!(screen.dock.find("ink").is_none());
+    assert!(screen.dock.find("spinner").is_none());
+    screen.show(linked(Some(1)), 0.3);
+    assert!(screen.dock.find("done").is_some());
+    screen.wait(1.5);
+    assert!(screen.dock.find("apply").is_none(), "the dock is folded");
+}
+
+#[test]
+fn what_went_wrong_is_not_celebrated() {
+    let mut screen = Screen::new();
+    screen.click_round("import", linked(None));
+    screen.show(working(), 0.3);
+    assert!(screen.dock.find("spinner").is_some());
+    let failed = DockState {
+        panel: Panel::Error {
+            message: "CK3 did not respond in time.".into(),
+            live: true,
+            again: true,
+        },
+        ..linked(None)
+    };
+    screen.show(failed, 0.5);
+    assert!(screen.dock.find("spinner").is_none());
+    screen.wait(1.0);
+    assert!(screen.dock.find("done").is_none());
+
+    /* Also after "Try again", the dock lights up once it worked. */
+    screen.show(working(), 0.3);
+    screen.show(linked(Some(1)), 0.3);
+    assert!(screen.dock.find("done").is_some());
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use rune::{Color, El, ElementShader, ShaderSpec, el};
 
-use super::ink;
+use super::ink::{self, Flow};
 use super::theme::rgb;
 
 /// The glass from left to right. The shader has the same colors, this is for the moment before it
@@ -18,10 +18,10 @@ const COLORS: [(f32, u32); 4] = [
     (1.0, 0xffddb7),
 ];
 
-/// Lengths are shares of the pill's height, which is 136 in the design. `rune_param(1)` is 0 for
+/// Lengths are shares of the pill's height, which is 136 in the design. `rune_param(0)` is 0 for
 /// the still design and 1 for the moving one. Then the colors behave like ink in water: currents
 /// bend them, and drops of them well up, spread and fade. The light at the lower rim does the same.
-/// All of that repeats after 12 seconds. `rune_param(0)` sets one button ahead of another.
+/// All of that repeats after 12 seconds. The next three are its [`Flow`].
 const LIGHT: &str = r#"
 const BLUE = vec3<f32>(0.039, 0.451, 0.992);
 const SKY = vec3<f32>(0.447, 0.737, 1.0);
@@ -55,13 +55,13 @@ fn ink(at: vec2<f32>, width: f32, time: f32) -> f32 {
 
 @fragment
 fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
-    let time = u_rune.time + rune_param(0u);
+    let time = flowing(1u);
     let width = u_rune.size.x / u_rune.size.y;
     let at = vec2<f32>(in.uv.x * width, in.uv.y);
 
     var color = vec3<f32>(0.0);
     var light = 0.0;
-    if (rune_param(1u) == 0.0) {
+    if (rune_param(0u) == 0.0) {
         color = glass(in.uv.x);
         let along = (in.uv.x - 0.5) / 0.255;
         let down = (at.y - 116.0 / 136.0) / (12.0 / 136.0);
@@ -96,10 +96,10 @@ fn whole_pill(height: f32) -> El {
 }
 
 /// Fills a pill of this height. Without movement, it looks like the design.
-pub fn light(height: f32, ahead: f32, moves: bool) -> El {
+pub fn light(height: f32, flow: Flow, moves: bool) -> El {
     let shader = ElementShader::new(&*AURORA);
     let shader = if moves {
-        shader.uniform_f32(ahead).uniform_f32(1.0).with_clock()
+        flow.pass_to(shader.uniform_f32(1.0)).with_clock()
     } else {
         shader
     };

@@ -25,6 +25,7 @@ line_icons! {
     CLOSE = r#"<path d="m6 6 12 12M18 6 6 18"/>"#;
     COLUMNS = r#"<rect x="3" y="5" width="5" height="14" rx="1"/><rect x="10" y="5" width="5" height="14" rx="1"/><rect x="17" y="5" width="4" height="14" rx="1"/>"#;
     COPY = r#"<rect x="8" y="8" width="10" height="10" rx="2"/><path d="M6 16H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>"#;
+    DONE = r#"<path stroke-width="2.6" d="m5 12 4 4L19 6"/>"#;
     DOWNLOAD = r#"<path d="M12 4v11M8 11l4 4 4-4M5 20h14"/>"#;
     EDIT = r#"<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z"/>"#;
     GRID = r#"<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>"#;
@@ -37,6 +38,7 @@ line_icons! {
     RECORD = r#"<circle cx="12" cy="12" r="6"/>"#;
     SEARCH = r#"<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>"#;
     SLIDERS = r#"<path d="M4 6h16M7 12h10M10 18h4"/>"#;
+    SPINNER = r#"<path stroke-width="2.6" d="M12 4a8 8 0 1 0 8 8"/>"#;
     STAR = r#"<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z"/>"#;
     TRASH = r#"<path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v5M14 11v5"/>"#;
     WARNING = r#"<path d="M12 4 21 20H3z"/><path d="M12 9v5M12 17h.01"/>"#;

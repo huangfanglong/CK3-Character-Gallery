@@ -1,9 +1,16 @@
 //! Colors that spread like ink in water, for the light in the dock's buttons.
 
-use rune::ShaderSpec;
+use rune::{ElementShader, ShaderSpec};
 
 /// Lengths are shares of the height of the button. All of this repeats after 12 seconds.
 const WATER: &str = r#"
+// The time for the colors. They can be ahead by `rune_param(first)`. From the time in the next one
+// on, and for as long as the third one says, they move four times as fast.
+fn flowing(first: u32) -> f32 {
+    let hurried = clamp(u_rune.time - rune_param(first + 1u), 0.0, rune_param(first + 2u));
+    return u_rune.time + rune_param(first) + 3.0 * hurried;
+}
+
 // Where the currents carried what is here now.
 fn stirred(at: vec2<f32>, time: f32) -> vec2<f32> {
     let turn = 6.28318 * time / 12.0;
@@ -44,7 +51,44 @@ fn nearby(number: i32) -> vec2<f32> {
     let angle = 2.4 * f32(number);
     return 0.22 * sqrt((f32(number) + 0.5) / 8.0) * vec2<f32>(cos(angle), sin(angle));
 }
+
+// How far this is outside of a pill around the middle, or inside if it is negative.
+fn outside(at: vec2<f32>, half: vec2<f32>) -> f32 {
+    return length(vec2<f32>(max(abs(at.x) - half.x + half.y, 0.0), at.y)) - half.y;
+}
+
+// How much of this pixel a shape covers whose edge is this far away.
+fn covered(outside: f32, pixels: f32) -> f32 {
+    return clamp(0.5 - outside * pixels, 0.0, 1.0);
+}
 "#;
+
+/// How far the colors of a button have moved on. Two buttons with the same colors never look the
+/// same if one of them is ahead.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Flow {
+    /// In seconds.
+    pub ahead: f32,
+    /// Since when ([`rune::Tx::t`]) and for how many seconds they hurry.
+    pub hurry: (f32, f32),
+}
+
+impl Flow {
+    /// The colors as they are when the hurry is over.
+    pub fn afterwards(self) -> Flow {
+        Flow {
+            ahead: (self.ahead + 3.0 * self.hurry.1) % 12.0,
+            hurry: (0.0, 0.0),
+        }
+    }
+
+    pub fn pass_to(self, shader: ElementShader) -> ElementShader {
+        shader
+            .uniform_f32(self.ahead)
+            .uniform_f32(self.hurry.0)
+            .uniform_f32(self.hurry.1)
+    }
+}
 
 /// A shader that can use the functions above.
 pub fn shader(light: &str) -> ShaderSpec {

@@ -6,36 +6,13 @@
 //! the settings from there. Its license is in `assets/DISTORTION-WAVES-LICENSE.txt`.
 
 use std::sync::LazyLock;
-use std::time::Duration;
 
 use rune::{El, ElementShader, ShaderSpec, Tx, col};
 
+use super::moment::Moment;
+
 /// How long all of it takes.
 const SECONDS: f64 = 3.24;
-
-/// A wave that was started.
-#[derive(Clone, Copy)]
-pub struct Wave {
-    /// The time of [`Tx::t`], the clock of shaders. It stands still while nothing moves in the
-    /// window, so it is behind the other one.
-    pub started: f64,
-    /// The time of [`Tx::clock`].
-    ends: f64,
-}
-
-impl Wave {
-    pub fn start(tx: &mut Tx) -> Wave {
-        tx.wake_after(Duration::from_secs_f64(SECONDS + 0.05));
-        Wave {
-            started: tx.t(),
-            ends: tx.clock() + SECONDS,
-        }
-    }
-
-    pub fn is_over(self, now: f64) -> bool {
-        now >= self.ends
-    }
-}
 
 /// Where the wave is. `rune_param(0)` is when it started. Lengths are those of the original, in
 /// which the area is about as large as a phone.
@@ -379,10 +356,14 @@ fn shader(step: &str) -> ShaderSpec {
 static BLURRED: LazyLock<ShaderSpec> = LazyLock::new(|| shader(BLUR));
 static LIT: LazyLock<ShaderSpec> = LazyLock::new(|| shader(LIGHT));
 
+pub fn start(tx: &mut Tx) -> Moment {
+    Moment::start(SECONDS, tx)
+}
+
 /// Sends the wave, if there is one, through a sheet with corners of 24 points.
 ///
 /// The layers for it are always there. Otherwise a wave would turn the sheet into a new one.
-pub fn layers(sheet: El, wave: Option<Wave>) -> El {
+pub fn layers(sheet: El, wave: Option<Moment>) -> El {
     let steps: [(&ShaderSpec, [f32; 2]); 3] = [
         (&BLURRED, [1.0, 0.0]),
         (&BLURRED, [0.0, 1.0]),
