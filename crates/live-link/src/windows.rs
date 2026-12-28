@@ -10,11 +10,12 @@ use windows_sys::Win32::Foundation::{HANDLE, HMODULE};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY,
-    VirtualQueryEx,
+    MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOCACHE, PAGE_READWRITE,
+    PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
-    K32EnumProcessModules, K32GetModuleBaseNameW, K32GetModuleInformation, MODULEINFO,
+    K32EnumProcessModules, K32GetModuleBaseNameW, K32GetModuleInformation, K32QueryWorkingSetEx,
+    MODULEINFO, PSAPI_WORKING_SET_EX_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -24,7 +25,7 @@ use windows_sys::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath};
 
 use crate::Game;
 use crate::error::Result;
-use crate::process::{Access, Process, Region};
+use crate::process::{Access, PAGE, Process, Region};
 
 struct WindowsProcess {
     handle: OwnedHandle,
@@ -151,6 +152,9 @@ impl Process for WindowsProcess {
     }
 
     fn region(&self, address: u64) -> Option<Region> {
+        // The graphics driver keeps textures in memory of these kinds, often more than the game's
+        // own objects need, and reading it takes minutes.
+        const NOT_FOR_OBJECTS: u32 = PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE;
         let mut info = MEMORY_BASIC_INFORMATION::default();
         // SAFETY: `info` has the announced size.
         let known = unsafe {
@@ -167,8 +171,26 @@ impl Process for WindowsProcess {
             private: info.State == MEM_COMMIT
                 && info.Type == MEM_PRIVATE
                 && matches!(info.Protect & 0xff, PAGE_READWRITE | PAGE_WRITECOPY)
-                && info.Protect & PAGE_GUARD == 0,
+                && info.Protect & NOT_FOR_OBJECTS == 0,
         })
+    }
+
+    fn in_ram(&self, address: u64, count: usize) -> Vec<bool> {
+        let page = |index| PSAPI_WORKING_SET_EX_INFORMATION {
+            VirtualAddress: (address + index * PAGE as u64) as *mut c_void,
+            ..Default::default()
+        };
+        let mut pages: Vec<_> = (0..count as u64).map(page).collect();
+        let size = size_of_val(pages.as_slice()) as u32;
+        // SAFETY: `pages` has the announced size. Windows only looks its addresses up.
+        let known = unsafe {
+            K32QueryWorkingSetEx(self.handle.as_raw_handle(), pages.as_mut_ptr().cast(), size)
+        };
+        // SAFETY: every value of the flags is valid. The lowest one says that the page is in RAM.
+        let is_in_ram = |page: &PSAPI_WORKING_SET_EX_INFORMATION| unsafe {
+            known != 0 && page.VirtualAttributes.Flags & 1 != 0
+        };
+        pages.iter().map(is_in_ram).collect()
     }
 }
 
@@ -193,8 +215,13 @@ mod tests {
     use std::fs;
     use std::io::{BufRead, BufReader, Read, stdin};
     use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
+    use std::ptr::null;
 
+    use windows_sys::Win32::System::Memory::{MEM_RESERVE, VirtualAlloc};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     use super::*;
@@ -202,6 +229,22 @@ mod tests {
     use crate::simulation::{RUNNING, TestFolder};
 
     const PLAYS_THE_GAME: &str = "LIVE_LINK_TEST_PLAYS_THE_GAME";
+    const UNUSED: usize = 256 * 1024 * 1024;
+
+    fn allocate(size: usize, protection: u32) -> *mut u64 {
+        let memory = unsafe { VirtualAlloc(null(), size, MEM_RESERVE | MEM_COMMIT, protection) };
+        assert!(!memory.is_null());
+        memory.cast()
+    }
+
+    /// How many bytes of the other process are in RAM.
+    fn ram_of(child: &Child) -> usize {
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let known = unsafe { K32GetProcessMemoryInfo(child.as_raw_handle(), &mut counters, size) };
+        assert_ne!(known, 0);
+        counters.WorkingSetSize
+    }
 
     /// Runs as the other process of the test below: it shows where its memory is, waits until its
     /// input ends, and checks what was written there meanwhile.
@@ -214,6 +257,11 @@ mod tests {
         let mut memory = vec![0; 0x4000];
         memory[0x1000..0x1008].copy_from_slice(&mark.to_le_bytes());
         let memory = std::hint::black_box(memory);
+        // Memory like that of textures, and memory that was asked for but never used.
+        let texture = allocate(PAGE, PAGE_READWRITE | PAGE_WRITECOMBINE);
+        unsafe { texture.write_volatile(mark) };
+        allocate(UNUSED, PAGE_READWRITE);
+        println!("texture={}", texture as u64);
         println!("memory={}", memory.as_ptr() as u64);
         stdin().read_to_end(&mut Vec::new()).unwrap();
         assert_eq!(std::hint::black_box(&memory)[0x2000..0x2004], [1, 2, 3, 4]);
@@ -233,12 +281,15 @@ mod tests {
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let address = lines.find_map(|line| {
-            line.unwrap()
-                .split_once("memory=")
-                .map(|(_, address)| address.parse::<u64>().unwrap())
-        });
-        let address = address.unwrap();
+        let mut place = |name: &str| {
+            let address = lines.find_map(|line| {
+                let line = line.unwrap();
+                let (_, address) = line.split_once(name)?;
+                Some(address.parse::<u64>().unwrap())
+            });
+            address.unwrap()
+        };
+        let (texture, address) = (place("texture="), place("memory="));
         let game = |pid, path: &std::path::Path| Game {
             pid,
             executable: path.to_str().unwrap().to_uppercase(),
@@ -259,9 +310,13 @@ mod tests {
                 .is_err()
         );
         let mark = memory.words::<1>(address + 0x1000).unwrap()[0];
+        let before = ram_of(&child);
         let [found, other] = find_instances(&memory, [mark, !mark]).unwrap();
         assert!(found.contains(&(address + 0x1000)), "{found:x?}");
         assert!(other.is_empty());
+        assert!(!found.contains(&texture), "no object is there");
+        let fetched = ram_of(&child).saturating_sub(before);
+        assert!(fetched < UNUSED / 10, "{fetched} bytes came into the RAM");
         assert!(
             !process.write(address + 0x2000, &[1, 2, 3, 4]),
             "it was opened for reading"

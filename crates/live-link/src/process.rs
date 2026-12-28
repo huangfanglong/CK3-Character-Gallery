@@ -30,7 +30,8 @@ pub(crate) enum Access {
 pub(crate) struct Region {
     pub base: u64,
     pub size: u64,
-    /// Whether the game keeps its own objects here: readable, writable and shared with nobody.
+    /// Whether the game keeps its own objects here: readable, writable, shared with nobody, and not
+    /// made for the graphics card.
     pub private: bool,
 }
 
@@ -46,6 +47,8 @@ pub(crate) trait Process {
     fn write(&self, address: u64, bytes: &[u8]) -> bool;
     /// The region that contains `address`, or `None` behind the last one.
     fn region(&self, address: u64) -> Option<Region>;
+    /// Tells for each of the `count` pages from `address` on whether it is in RAM.
+    fn in_ram(&self, address: u64, count: usize) -> Vec<bool>;
 }
 
 /// Says when a request has to end early. Every step before a change of DNA asks this. A change that
@@ -197,7 +200,10 @@ pub(crate) fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Searches all of the game's own memory for objects that start with one of `vtables`.
+/// Searches the game's own memory for objects that start with one of `vtables`.
+///
+/// It leaves out what is not in RAM. A window that the game shows is there, and reading the rest would
+/// fetch it, which can be more than the computer has room for.
 pub(crate) fn find_instances(memory: &Memory, vtables: [u64; 2]) -> Result<[Vec<u64>; 2]> {
     let mut found = [Vec::new(), Vec::new()];
     let mut buffer = vec![0; SEARCH_CHUNK];
@@ -212,21 +218,25 @@ pub(crate) fn find_instances(memory: &Memory, vtables: [u64; 2]) -> Result<[Vec<
         }
         while region.private && address < end {
             let size = SEARCH_CHUNK.min((end - address) as usize);
-            let chunk = &mut buffer[..size];
-            // A region that is released meanwhile cannot supply a trusted object.
-            if optional(memory.read(address, chunk))?.is_some() {
-                for (index, word) in chunk.as_chunks().0.iter().enumerate() {
-                    let word = u64::from_le_bytes(*word);
-                    let Some(class) = vtables.iter().position(|vtable| *vtable == word) else {
-                        continue;
-                    };
-                    found[class].push(address + index as u64 * 8);
-                    if found[class].len() > MAX_INSTANCES {
+            let in_ram = memory.process.in_ram(address, size / PAGE);
+            let mut start = address;
+            for pages in in_ram.chunk_by(|a, b| a == b) {
+                let chunk = &mut buffer[..pages.len() * PAGE];
+                // Memory that is released meanwhile cannot supply a trusted object.
+                if pages[0] && optional(memory.read(start, chunk))?.is_some() {
+                    for (index, word) in chunk.as_chunks().0.iter().enumerate() {
+                        let word = u64::from_le_bytes(*word);
+                        if let Some(class) = vtables.iter().position(|vtable| *vtable == word) {
+                            found[class].push(start + index as u64 * 8);
+                        }
+                    }
+                    if found.iter().any(|objects| objects.len() > MAX_INSTANCES) {
                         return Err(Error::Ambiguous(
                             "CK3 has too many possible interface objects; Live Game Link will not guess.",
                         ));
                     }
                 }
+                start += chunk.len() as u64;
             }
             address += size as u64;
         }
@@ -237,14 +247,29 @@ pub(crate) fn find_instances(memory: &Memory, vtables: [u64; 2]) -> Result<[Vec<
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
 
     const VTABLES: [u64; 2] = [0x1_4000_1000, 0x1_4000_2000];
 
     /// Regions without gaps: their address, their bytes, and whether they are private and readable.
-    struct Heap(Vec<(u64, Vec<u8>, bool, bool)>);
+    struct Heap {
+        regions: Vec<(u64, Vec<u8>, bool, bool)>,
+        /// The pages that are not in RAM.
+        absent: Vec<u64>,
+        reads: RefCell<Vec<(u64, usize)>>,
+    }
 
     impl Heap {
+        fn new(regions: Vec<(u64, Vec<u8>, bool, bool)>) -> Self {
+            Self {
+                regions,
+                absent: Vec::new(),
+                reads: RefCell::default(),
+            }
+        }
+
         fn search(&self) -> Result<[Vec<u64>; 2]> {
             find_instances(&Memory::new(self, &Stop::default()), VTABLES)
         }
@@ -260,7 +285,9 @@ mod tests {
         }
 
         fn read(&self, address: u64, buffer: &mut [u8]) -> bool {
-            let region = self.0.iter().rfind(|region| region.0 <= address).unwrap();
+            self.reads.borrow_mut().push((address, buffer.len()));
+            let region = self.regions.iter().rfind(|region| region.0 <= address);
+            let region = region.unwrap();
             let bytes = &region.1[(address - region.0) as usize..];
             buffer.copy_from_slice(&bytes[..buffer.len()]);
             region.3
@@ -271,12 +298,18 @@ mod tests {
         }
 
         fn region(&self, address: u64) -> Option<Region> {
-            let (base, bytes, private, _) = self.0.iter().find(|region| region.0 == address)?;
+            let (base, bytes, private, _) =
+                self.regions.iter().find(|region| region.0 == address)?;
             Some(Region {
                 base: *base,
                 size: bytes.len() as u64,
                 private: *private,
             })
+        }
+
+        fn in_ram(&self, address: u64, count: usize) -> Vec<bool> {
+            let pages = (address..).step_by(PAGE).take(count);
+            pages.map(|page| !self.absent.contains(&page)).collect()
         }
     }
 
@@ -299,7 +332,7 @@ mod tests {
             (SEARCH_CHUNK, window),
             (large - 8, window),
         ];
-        let heap = Heap(vec![
+        let heap = Heap::new(vec![
             (0x1_0000, region(PAGE, &[(0x10, window)]), false, true),
             (0x1_1000, region(PAGE, &[(0x20, window)]), true, false),
             (0x1_2000, region(large, &objects), true, true),
@@ -313,22 +346,39 @@ mod tests {
     }
 
     #[test]
+    fn reads_nothing_that_is_not_in_ram() {
+        let [window, _] = VTABLES;
+        let start = 0x1_0000;
+        let page = |index: usize| start + (index * PAGE) as u64;
+        let objects: Vec<_> = (0..6).map(|index| (index * PAGE + 8, window)).collect();
+        let mut heap = Heap::new(vec![(start, region(6 * PAGE, &objects), true, true)]);
+        heap.absent = vec![page(0), page(3), page(5)];
+        let expected = [1, 2, 4].map(|index| page(index) + 8).to_vec();
+        assert_eq!(heap.search(), Ok([expected, Vec::new()]));
+        assert_eq!(
+            *heap.reads.borrow(),
+            [(page(1), 2 * PAGE), (page(4), PAGE)],
+            "neighbors at once"
+        );
+    }
+
+    #[test]
     fn refuses_more_objects_than_a_game_can_have() {
         let objects: Vec<_> = (0..=MAX_INSTANCES)
             .map(|index| (index * 8, VTABLES[0]))
             .collect();
-        let allowed = Heap(vec![(0x1_0000, region(PAGE, &objects[1..]), true, true)]);
+        let allowed = Heap::new(vec![(0x1_0000, region(PAGE, &objects[1..]), true, true)]);
         assert_eq!(
             allowed.search().map(|[windows, _]| windows.len()),
             Ok(MAX_INSTANCES)
         );
-        let too_many = Heap(vec![(0x1_0000, region(PAGE, &objects), true, true)]);
+        let too_many = Heap::new(vec![(0x1_0000, region(PAGE, &objects), true, true)]);
         assert!(matches!(too_many.search(), Err(Error::Ambiguous(_))));
     }
 
     #[test]
     fn stops_when_the_regions_do_not_go_on() {
-        let empty = Heap(vec![(0x1_0000, Vec::new(), true, true)]);
+        let empty = Heap::new(vec![(0x1_0000, Vec::new(), true, true)]);
         assert!(
             empty
                 .search()
@@ -338,7 +388,7 @@ mod tests {
 
     #[test]
     fn limits_a_read_before_it_happens() {
-        let (heap, stop) = (Heap(Vec::new()), Stop::default());
+        let (heap, stop) = (Heap::new(Vec::new()), Stop::default());
         let memory = Memory::new(&heap, &stop);
         assert!(memory.bytes(0x1_0000, MAX_READ + 1).is_err());
     }

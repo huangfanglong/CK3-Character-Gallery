@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Import, Apply and Undo no longer wait for a long search of CK3, or fail because of it.
 - A game dock that you turned off no longer appears when its settings are in use at launch.
 - Animated portraits no longer keep playing while a borderless CK3 covers the gallery.
+- Live Game Link no longer reads all of CK3's memory in the main menu or while a save loads. That could fill the RAM and keep Import and Apply off for minutes after loading.
 - The README names the folder of your archive correctly.
 
 ### Removed

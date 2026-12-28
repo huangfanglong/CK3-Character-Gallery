@@ -6,13 +6,16 @@ use crate::engine::Clock;
 use crate::error::{Error, Result, optional};
 use crate::genes::GeneCatalog;
 use crate::image::{
-    CHARACTER, DATABASE, GUI_WINDOW, HANDLER, IDLER, IDLER_GFX, Image, WINDOW, u64_at,
+    CHARACTER, DATABASE, GUI_WINDOW, HANDLER, IDLER, IDLER_GFX, Image, STATES, WINDOW, u64_at,
 };
 use crate::layout::Layout;
 use crate::process::{Memory, USER_SPACE, find_instances};
 use crate::{Game, Target};
 
+/// How long the poll waits before it searches the heap, counted from the moment when nothing else
+/// led to a character any more. Each further search waits twice as long.
 const HEAP_SEARCH_PAUSE: i64 = 30_000;
+const MAX_HEAP_SEARCH_PAUSE: i64 = 120_000;
 const STATIC_SEARCH_PAUSE: i64 = 5_000;
 const MAX_DATABASE: u32 = 0x100_0000;
 const MAX_NAME: u64 = 120;
@@ -67,7 +70,9 @@ pub(crate) struct Session {
     /// Where the window's GUI was found last.
     gui_offset: Option<u32>,
     heap: Option<HeapObjects>,
-    next_heap_search: i64,
+    /// When the poll may search the heap, and how long it waits for that. `None` while it gets on
+    /// without a search.
+    heap_search: Option<(i64, i64)>,
     /// The classes without a static pointer, and when the poll may look for one again.
     static_failures: HashMap<&'static str, i64>,
 }
@@ -90,7 +95,7 @@ impl Session {
             clock,
             gui_offset: None,
             heap: None,
-            next_heap_search: 0,
+            heap_search: None,
             static_failures: HashMap::new(),
         }
     }
@@ -111,9 +116,9 @@ impl Session {
         example for another save. Retry once without trusting the ones found earlier; never retry an
         ambiguous identity. A closed window is common while polling, so the poll keeps checking the
         known objects for a reopened window and leaves each search to its pause: seconds for the
-        static pointers, longer for the whole heap. */
+        static pointers, longer for the heap. */
         let now = (self.clock)();
-        let search_heap = !background || now >= self.next_heap_search;
+        let search_heap = !background || self.may_search_heap();
         let search_statics = self
             .static_failures
             .values()
@@ -139,8 +144,9 @@ impl Session {
         background: bool,
         trust_heap: bool,
     ) -> Result<Character> {
+        let (candidates, windows) = self.find_candidates(memory, background, trust_heap)?;
         let mut databases = Vec::new();
-        for database in self.database_candidates(memory, background, trust_heap)? {
+        for database in candidates {
             databases.extend(optional(self.database_slots(memory, database))?.flatten());
         }
         if databases.is_empty() {
@@ -150,7 +156,7 @@ impl Session {
         }
         let mut matches = BTreeSet::new();
         let mut closed = false;
-        for window in self.window_candidates(memory, background, trust_heap)? {
+        for window in windows {
             // Objects on the heap can keep a virtual table after the game has discarded them.
             let shown = self.find_shown_characters(memory, window, &databases, &mut matches);
             closed |= optional(shown)? == Some(true);
@@ -191,6 +197,7 @@ impl Session {
             catalog_hash: self.catalog.hash.clone(),
             exe_hash: self.exe_hash.clone(),
         };
+        self.heap_search = None;
         Ok(Character {
             fingerprint,
             name,
@@ -289,42 +296,43 @@ impl Session {
         Ok(Some(opacity))
     }
 
-    fn database_candidates(
+    /// The character databases and the character windows that the running game may use.
+    fn find_candidates(
         &mut self,
         memory: &Memory,
         background: bool,
         trust_heap: bool,
-    ) -> Result<Vec<u64>> {
-        let on_heap = self
-            .heap
-            .as_ref()
-            .is_some_and(|heap| !heap.databases.is_empty());
-        match self.static_object(memory, DATABASE, background, trust_heap && on_heap)? {
-            Some(database) => Ok(vec![database]),
-            None => Ok(self.heap_objects(memory, background)?.databases),
+    ) -> Result<(Vec<u64>, Vec<u64>)> {
+        let heap = self.heap.as_ref().filter(|_| trust_heap);
+        let has_windows = heap.is_some_and(|heap| !heap.windows.is_empty());
+        let has_databases = heap.is_some_and(|heap| !heap.databases.is_empty());
+        let state = self.static_object(memory, &STATES, background, has_windows)?;
+        if state.is_some_and(|(_, state)| state != IDLER) {
+            // No character window can exist now, so there is nothing to search for.
+            self.heap_search = None;
+            return Err(Error::NoCharacter(
+                "No game is running in CK3. Load a save first.",
+            ));
         }
-    }
-
-    fn window_candidates(
-        &mut self,
-        memory: &Memory,
-        background: bool,
-        trust_heap: bool,
-    ) -> Result<Vec<u64>> {
-        let on_heap = self
-            .heap
-            .as_ref()
-            .is_some_and(|heap| !heap.windows.is_empty());
-        let idler = self.static_object(memory, IDLER, background, trust_heap && on_heap)?;
-        if let Some(idler) = idler
-            && let Some(window) = optional(self.window_of(memory, idler))?.flatten()
-        {
-            return Ok(vec![window]);
+        let window = match state {
+            Some((idler, _)) => optional(self.window_of(memory, idler))?.flatten(),
+            None => None,
+        };
+        let database = self.static_object(memory, &[DATABASE], background, has_databases)?;
+        let database = database.map(|(database, _)| database);
+        if let (Some(database), Some(window)) = (database, window) {
+            self.heap_search = None;
+            return Ok((vec![database], vec![window]));
         }
-        /* Recent CK3 builds can keep these objects alive without the old static pointers. A match
-        on the heap is only a candidate: its virtual table, visible GUI, shown ID, and the class, own
-        ID and database slot of the character are all checked before it is used. */
-        Ok(self.heap_objects(memory, background)?.windows)
+        /* One of them is missing for a moment when a game begins or ends, and in a build that keeps
+        its pointers elsewhere. For that build the heap is searched. A match there is only a
+        candidate: its virtual table, visible GUI, shown ID, and the class, own ID and database slot
+        of the character are all checked before it is used. */
+        let heap = self.heap_objects(memory, background)?;
+        Ok((
+            database.map_or(heap.databases, |database| vec![database]),
+            window.map_or(heap.windows, |window| vec![window]),
+        ))
     }
 
     fn window_of(&self, memory: &Memory, idler: u64) -> Result<Option<u64>> {
@@ -344,37 +352,47 @@ impl Session {
     fn static_object(
         &mut self,
         memory: &Memory,
-        class: &'static str,
+        classes: &[&'static str],
         background: bool,
         prefer_heap: bool,
-    ) -> Result<Option<u64>> {
-        if let Some(retry_at) = self.static_failures.get(class)
+    ) -> Result<Option<(u64, &'static str)>> {
+        if let Some(retry_at) = self.static_failures.get(classes[0])
             && (prefer_heap || background && (self.clock)() < *retry_at)
         {
             return Ok(None);
         }
-        let object = optional(self.image.static_object(memory, class))?.flatten();
+        let object = optional(self.image.static_object(memory, classes))?.flatten();
         if object.is_some() {
-            self.static_failures.remove(class);
+            self.static_failures.remove(classes[0]);
         } else {
             self.static_failures
-                .insert(class, (self.clock)() + STATIC_SEARCH_PAUSE);
+                .insert(classes[0], (self.clock)() + STATIC_SEARCH_PAUSE);
         }
         Ok(object)
     }
 
-    /// Searches the whole heap, which takes long, and remembers what it found.
+    /// Whether the poll has waited long enough to search the heap. The first question begins the
+    /// wait.
+    fn may_search_heap(&mut self) -> bool {
+        let now = (self.clock)();
+        let first = (now + HEAP_SEARCH_PAUSE, HEAP_SEARCH_PAUSE);
+        now >= self.heap_search.get_or_insert(first).0
+    }
+
+    /// Searches the heap and remembers what it found.
     fn heap_objects(&mut self, memory: &Memory, background: bool) -> Result<HeapObjects> {
         if let Some(heap) = &self.heap {
             return Ok(heap.clone());
         }
-        if background && (self.clock)() < self.next_heap_search {
+        if background && !self.may_search_heap() {
             return Err("CK3 interface discovery is waiting to retry.".into());
         }
         let window = self.image.base + u64::from(self.layout.window_vtable);
         let found = find_instances(memory, [window, self.image.vtable(DATABASE)?]);
         if !found.as_ref().is_err_and(Error::is_stopped) {
-            self.next_heap_search = (self.clock)() + HEAP_SEARCH_PAUSE;
+            let longer = |(_, pause): (i64, i64)| (pause * 2).min(MAX_HEAP_SEARCH_PAUSE);
+            let pause = self.heap_search.map_or(HEAP_SEARCH_PAUSE, longer);
+            self.heap_search = Some(((self.clock)() + pause, pause));
         }
         let [windows, databases] = found?;
         Ok(self.heap.insert(HeapObjects { windows, databases }).clone())

@@ -10,7 +10,7 @@ use std::{env, fs};
 
 use crate::Game;
 use crate::engine::Engine;
-use crate::image::{CHARACTER, DATABASE, GUI_WINDOW, HANDLER, IDLER, IDLER_GFX, WINDOW};
+use crate::image::{CHARACTER, DATABASE, GUI_WINDOW, HANDLER, IDLER, IDLER_GFX, MENU, WINDOW};
 use crate::process::{Access, Process, Region, Stop, USER_SPACE, lock};
 
 pub(crate) const BASE: u64 = 0x1_4000_0000;
@@ -39,8 +39,8 @@ pub(crate) const SLOTS: u64 = 0x610_0000;
 pub(crate) const SHOWN_IDS: [u64; 2] = [0xc8, 0xf8];
 pub(crate) const GENE_COUNT: usize = 24;
 
-const CLASSES: [&str; 7] = [
-    WINDOW, CHARACTER, IDLER, DATABASE, IDLER_GFX, HANDLER, GUI_WINDOW,
+const CLASSES: [&str; 8] = [
+    WINDOW, CHARACTER, IDLER, DATABASE, IDLER_GFX, HANDLER, GUI_WINDOW, MENU,
 ];
 
 /// The sections: name, address, position in the file, size in the file and size in memory.
@@ -502,6 +502,10 @@ impl Process for SimulatedProcess {
                 private: block.private,
             }
         })
+    }
+
+    fn in_ram(&self, _: u64, count: usize) -> Vec<bool> {
+        vec![true; count]
     }
 }
 

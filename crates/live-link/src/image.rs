@@ -11,10 +11,18 @@ pub(crate) const GUI_WINDOW: &str = ".?AVCPdxGuiWindow@@";
 pub(crate) const HANDLER: &str = ".?AVCIngameInterfaceHandler@@";
 pub(crate) const IDLER: &str = ".?AVCInGameInterfaceIdler@@";
 pub(crate) const IDLER_GFX: &str = ".?AVCIngameInterfaceIdlerGfx@@";
+pub(crate) const MENU: &str = ".?AVCFrontendInterfaceIdler@@";
 pub(crate) const WINDOW: &str = ".?AVCCharacterWindow@@";
 
-/// The classes whose virtual tables have to be known.
-const CLASSES: [&str; 6] = [CHARACTER, DATABASE, HANDLER, IDLER, IDLER_GFX, WINDOW];
+/// What CK3 is doing. The same static variable leads to an object of the first class in a running
+/// game, of the second one in the main menu, and of the third one while a save is loaded.
+///
+/// CK3 has a few more, for creating or joining a game. They were never seen in use, so they do not
+/// count as an answer.
+pub(crate) const STATES: [&str; 3] = [IDLER, MENU, ".?AVCLoadSavegameInterfaceIdler@@"];
+
+/// The other classes whose virtual tables have to be known.
+const CLASSES: [&str; 5] = [CHARACTER, DATABASE, HANDLER, IDLER_GFX, WINDOW];
 
 const MAX_IMAGE: u32 = 1024 * 1024 * 1024;
 const MAX_SECTIONS: u16 = 96;
@@ -50,7 +58,7 @@ pub(crate) struct Image {
     size: u64,
     sections: Vec<Section>,
     vtables: Vec<VTable>,
-    /// Where the pointers to objects that exist only once were found.
+    /// Where the pointers to objects that exist only once were found, by the first possible class.
     statics: HashMap<&'static str, u64>,
 }
 
@@ -112,7 +120,7 @@ impl Image {
         for (section, bytes) in [(data, &variables), (rdata, &constants)] {
             for name in find_all(bytes, b".?AV") {
                 memory.stop.check()?;
-                let class = CLASSES.into_iter().find(|class| {
+                let class = CLASSES.into_iter().chain(STATES).find(|class| {
                     let rest = bytes[name..].strip_prefix(class.as_bytes());
                     rest.is_some_and(|rest| rest.starts_with(&[0]))
                 });
@@ -199,31 +207,50 @@ impl Image {
         Ok(name.is_some_and(|name| name.strip_suffix(&[0]) == Some(class.as_bytes())))
     }
 
-    /// The object of `class` that exists only once and that a static variable points to.
-    pub fn static_object(&mut self, memory: &Memory, class: &'static str) -> Result<Option<u64>> {
-        if let Some(variable) = self.statics.remove(class)
-            && let Some(object) = self.object_behind(memory, variable, class)?
+    /// The object of one of `classes` that exists only once and that a static variable points to,
+    /// with its class.
+    pub fn static_object(
+        &mut self,
+        memory: &Memory,
+        classes: &[&'static str],
+    ) -> Result<Option<(u64, &'static str)>> {
+        if let Some(variable) = self.statics.remove(classes[0])
+            && let Some(object) = self.object_behind(memory, variable, classes)?
         {
-            self.statics.insert(class, variable);
+            self.statics.insert(classes[0], variable);
             return Ok(Some(object));
         }
-        let Some(variable) = self.find_static(memory, class)? else {
+        let Some(variable) = self.find_static(memory, classes)? else {
             return Ok(None);
         };
-        self.statics.insert(class, variable);
-        self.object_behind(memory, variable, class)
+        self.statics.insert(classes[0], variable);
+        self.object_behind(memory, variable, classes)
     }
 
-    fn object_behind(&self, memory: &Memory, variable: u64, class: &str) -> Result<Option<u64>> {
+    fn object_behind(
+        &self,
+        memory: &Memory,
+        variable: u64,
+        classes: &[&'static str],
+    ) -> Result<Option<(u64, &'static str)>> {
         let Some(object) = memory.pointer(variable)? else {
             return Ok(None);
         };
-        Ok(self.is_a(memory, object, class)?.then_some(object))
+        let Some(vtable) = memory.pointer(object)? else {
+            return Ok(None);
+        };
+        let mut classes = classes.iter().copied();
+        let class = classes.find(|class| self.vtable(class) == Ok(vtable));
+        Ok(class.map(|class| (object, class)))
     }
 
-    /// The only variable that points to an object of `class`. `None` if there are more.
-    fn find_static(&self, memory: &Memory, class: &str) -> Result<Option<u64>> {
-        let vtable = self.vtable(class)?;
+    /// The only variable that points to an object of one of `classes`. `None` if there are more.
+    fn find_static(&self, memory: &Memory, classes: &[&str]) -> Result<Option<u64>> {
+        let vtables = classes.iter().map(|class| self.vtable(class));
+        let vtables: Vec<u64> = vtables.filter_map(Result::ok).collect();
+        if vtables.is_empty() {
+            return Ok(None);
+        }
         let data = self.section(".data")?;
         if data.mapped_size > MAX_READ {
             return Err("CK3’s mapped .data section is too large to validate.".into());
@@ -254,7 +281,8 @@ impl Image {
                 continue;
             }
             for &(object, variable) in objects {
-                let is_match = u64_at(&page, (object - start) as usize) == Some(vtable);
+                let vtable = u64_at(&page, (object - start) as usize);
+                let is_match = vtable.is_some_and(|vtable| vtables.contains(&vtable));
                 if is_match && found.replace(variable).is_some() {
                     return Ok(None);
                 }
@@ -440,7 +468,7 @@ mod tests {
         let simulation = Simulation::new();
         with_image(&simulation, |memory, mut image| {
             let before = simulation.state().reads.len();
-            assert_eq!(image.find_static(memory, IDLER), Ok(Some(STATICS[0])));
+            assert_eq!(image.find_static(memory, &[IDLER]), Ok(Some(STATICS[0])));
             let reads = simulation.state().reads[before..].to_vec();
             assert_eq!(
                 reads,
@@ -451,13 +479,13 @@ mod tests {
                 ]
             );
             assert_eq!(
-                image.static_object(memory, DATABASE),
-                Ok(Some(DATABASE_OBJECT))
+                image.static_object(memory, &[DATABASE]),
+                Ok(Some((DATABASE_OBJECT, DATABASE)))
             );
 
             // A second pointer to the same object is one too many.
             simulation.state().put_word(DATA + 0x20, IDLER_OBJECT);
-            assert_eq!(image.find_static(memory, IDLER), Ok(None));
+            assert_eq!(image.find_static(memory, &[IDLER]), Ok(None));
         });
     }
 
@@ -467,7 +495,7 @@ mod tests {
         simulation.state().put_word(STATICS[0], 0);
         simulation.state().put_word(DATA + 0xe00, IDLER_OBJECT);
         with_image(&simulation, |memory, image| {
-            assert_eq!(image.find_static(memory, IDLER), Ok(Some(DATA + 0xe00)));
+            assert_eq!(image.find_static(memory, &[IDLER]), Ok(Some(DATA + 0xe00)));
         });
     }
 
@@ -476,11 +504,30 @@ mod tests {
         let simulation = Simulation::new();
         let moved = 0x700_0000;
         with_image(&simulation, |memory, mut image| {
-            assert_eq!(image.static_object(memory, IDLER), Ok(Some(IDLER_OBJECT)));
+            let found = |object| Ok(Some((object, IDLER)));
+            assert_eq!(image.static_object(memory, &[IDLER]), found(IDLER_OBJECT));
             simulation.state().move_object(IDLER_OBJECT, moved);
-            assert_eq!(image.static_object(memory, IDLER), Ok(None));
+            assert_eq!(image.static_object(memory, &[IDLER]), Ok(None));
             simulation.state().put_word(DATA + 0x40, moved);
-            assert_eq!(image.static_object(memory, IDLER), Ok(Some(moved)));
+            assert_eq!(image.static_object(memory, &[IDLER]), found(moved));
+        });
+    }
+
+    #[test]
+    fn tells_what_the_game_is_doing() {
+        let simulation = Simulation::new();
+        let menu = 0x700_0000;
+        simulation.state().add_object(menu, MENU);
+        simulation.state().put_word(STATICS[0], menu);
+        with_image(&simulation, |memory, mut image| {
+            assert_eq!(image.static_object(memory, &STATES), Ok(Some((menu, MENU))));
+            simulation.state().put_word(STATICS[0], IDLER_OBJECT);
+            assert_eq!(
+                image.static_object(memory, &STATES),
+                Ok(Some((IDLER_OBJECT, IDLER)))
+            );
+            let searches = simulation.state().static_searches();
+            assert_eq!(searches, 1, "it is always the same variable");
         });
     }
 

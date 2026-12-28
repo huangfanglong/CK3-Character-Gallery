@@ -3,7 +3,7 @@ use std::sync::MutexGuard;
 use std::sync::atomic::Ordering;
 
 use super::*;
-use crate::image::{CHARACTER, IDLER, WINDOW};
+use crate::image::{CHARACTER, IDLER, MENU, WINDOW};
 use crate::simulation::{
     CHARACTER_OBJECT, DATA, DATABASE_OBJECT, DNA, Event, GUI_OBJECT, HANDLER_OBJECT, IDLER_OBJECT,
     RUNNING, SHOWN_IDS, SLOTS, STATICS, Simulation, State, WINDOW_OBJECT, encode_base64, vtable,
@@ -333,7 +333,7 @@ fn searches_the_heap_again_for_a_replaced_window() {
     assert_eq!(player.state().heap_searches, 2);
 
     player.state().set_opacity(gui, 0.0);
-    for _ in 0..29 {
+    for _ in 0..30 {
         player.simulation.pass_seconds(1);
         assert!(problem(player.detect()).contains("character window is closed"));
     }
@@ -354,33 +354,104 @@ fn searches_the_heap_again_for_a_replaced_window() {
     assert_eq!(player.state().heap_searches, 3);
 }
 
-/// Newer builds have no static pointers. Looking for them reads all variables of the game, so a
-/// poll must not repeat a search that already failed.
+/// A build can have its static pointers elsewhere. Looking for them reads all variables of the game,
+/// so a poll must not do that again once the heap has led to a character.
 #[test]
 fn uses_the_heap_without_looking_for_statics_again() {
     let mut player = Player::without_statics();
-    assert_eq!(player.detect(), Ok(aella()));
-    assert_eq!(player.state().static_searches(), 2, "one for each object");
+    assert_eq!(player.polls_until_found(), 31);
+    let (statics, _) = player.searches();
     for _ in 0..60 {
         player.simulation.pass_seconds(1);
         assert_eq!(player.detect(), Ok(aella()));
     }
     player.import().unwrap();
-    assert_eq!(player.searches(), (2, 1));
+    assert_eq!(player.searches(), (statics, 1));
+}
+
+/// From the start of CK3 to an open character there is nothing to search for. In its main menu, and
+/// while a save loads, CK3 even tells that no game runs.
+#[test]
+fn searches_nothing_until_a_game_runs() {
+    let mut player = Player::without_statics();
+    let wait = |player: &mut Player, seconds, expected: &str| {
+        for _ in 0..seconds {
+            player.simulation.pass_seconds(1);
+            let refused = problem(player.detect());
+            assert!(refused.contains(expected), "{refused}");
+        }
+    };
+    wait(&mut player, 25, "waiting to retry");
+    player.state().add_object(FREE[0], MENU);
+    player.state().put_word(STATICS[0], FREE[0]);
+    wait(&mut player, 300, "No game is running");
+    assert!(problem(player.import()).contains("Load a save first"));
+
+    let statics = player.state().static_searches();
+    player.restore_statics();
+    player.state().put_word(HANDLER_OBJECT + 0x30, 0);
+    wait(&mut player, 25, "waiting to retry");
+    player
+        .state()
+        .put_word(HANDLER_OBJECT + 0x30, WINDOW_OBJECT);
+    assert_eq!(player.detect(), Ok(aella()), "the next poll finds it");
+    assert_eq!(player.searches(), (statics + 1, 0), "only for the database");
+}
+
+/// When a game begins or ends, its objects do not all come and go at the same moment.
+#[test]
+fn a_missing_object_does_not_start_a_search_at_once() {
+    let mut player = Player::new();
+    player.state().set_opacity(GUI_OBJECT, 0.0);
+    let finds_the_window = |player: &mut Player| {
+        player.simulation.pass_seconds(1);
+        problem(player.detect()).contains("character window is closed")
+    };
+    for (place, object) in [
+        (STATICS[0], IDLER_OBJECT),
+        (STATICS[1], DATABASE_OBJECT),
+        (HANDLER_OBJECT + 0x30, WINDOW_OBJECT),
+    ] {
+        assert!(finds_the_window(&mut player));
+        player.state().put_word(place, 0);
+        for _ in 0..25 {
+            assert!(!finds_the_window(&mut player));
+        }
+        player.state().put_word(place, object);
+        assert!((0..5).any(|_| finds_the_window(&mut player)));
+    }
+    assert_eq!(player.state().heap_searches, 0);
+}
+
+#[test]
+fn waits_longer_before_every_search_of_the_heap() {
+    let mut player = Player::without_statics();
+    for object in [WINDOW_OBJECT, DATABASE_OBJECT] {
+        player.state().set_private(object, false);
+    }
+    let (mut pauses, mut seconds) = (Vec::new(), 0);
+    while pauses.len() < 5 {
+        let searches = player.state().heap_searches;
+        assert!(player.detect().is_err());
+        if player.state().heap_searches > searches {
+            pauses.push(std::mem::take(&mut seconds));
+        }
+        player.simulation.pass_seconds(1);
+        seconds += 1;
+    }
+    assert_eq!(pauses, [30, 60, 120, 120, 120]);
 }
 
 #[test]
 fn waits_quietly_for_a_save() {
     let mut player = Player::without_statics();
-    for object in [WINDOW_OBJECT, DATABASE_OBJECT] {
-        player.state().set_private(object, false);
-    }
     for _ in 0..30 {
         player.simulation.pass_seconds(1);
-        assert!(problem(player.detect()).contains("character database is unavailable"));
+        assert!(problem(player.detect()).contains("waiting to retry"));
     }
-    let searches = player.state().static_searches();
-    assert!(searches <= 8, "{searches} searches in 30 seconds");
+    let (statics, heap) = player.searches();
+    assert!(statics <= 14, "{statics} searches in 30 seconds");
+    assert_eq!(heap, 0);
     player.restore_statics();
     let polls = player.polls_until_found();
     assert!(polls <= 5, "a loaded save is found after {polls} seconds");
@@ -395,18 +466,19 @@ fn a_closed_window_does_not_hide_the_new_one() {
         player.state().add_window(FREE[0], FREE[1], 1);
         player.state().set_opacity(FREE[1], 0.0);
         player.state().set_private(WINDOW_OBJECT, false);
-        for _ in 0..33 {
-            assert!(problem(player.detect()).contains("character window is closed"));
+        for second in 0..63 {
+            let is_closed = problem(player.detect()).contains("character window is closed");
+            assert_eq!(is_closed, second >= 30, "known since the first search");
             player.simulation.pass_seconds(1);
         }
         let (statics, heap) = player.searches();
-        assert!(statics <= 14, "{statics} searches in 33 seconds");
-        assert_eq!(heap, 2, "the slow search keeps its long pause");
+        assert!(statics <= 26, "{statics} searches in 63 seconds");
+        assert_eq!(heap, 1, "the search of the heap keeps its long pause");
         // The next search for static pointers is 2 seconds away, that of the heap 27 seconds.
         player.restore_statics();
         if returns_to_game {
             assert_eq!(player.detect_after_return(), Ok(aella()), "at once");
-            assert_eq!(player.state().heap_searches, 2);
+            assert_eq!(player.state().heap_searches, 1);
         } else {
             let polls = player.polls_until_found();
             assert!(polls <= 5, "the new window is found after {polls} seconds");
@@ -764,28 +836,35 @@ fn turning_off_ends_every_step_before_the_write() {
 
 #[test]
 fn a_search_that_was_ended_forgets_nothing() {
-    let mut player = Player::without_statics();
-    assert_eq!(player.detect(), Ok(aella()));
-    player.state().set_opacity(GUI_OBJECT, 0.0);
-    player.simulation.pass_seconds(60);
-    player.state().endless_heap = true;
-    let stop = Stop::default();
-    let raised = stop.gives_way.clone();
-    player.simulation.on_event(move |_, event| {
-        raised.fetch_or(event == Event::Searched, Ordering::Relaxed);
-    });
-    let ended = player.engine.detect(&player.simulation.game, false, &stop);
-    assert!(ended.is_err_and(|error| error.is_stopped()));
-    assert_eq!(player.searches().1, 2);
+    for is_opened_again in [true, false] {
+        let mut player = Player::without_statics();
+        player.polls_until_found();
+        player.state().set_opacity(GUI_OBJECT, 0.0);
+        for _ in 0..30 {
+            assert!(problem(player.detect()).contains("character window is closed"));
+            player.simulation.pass_seconds(1);
+        }
+        assert_eq!(player.searches().1, 1);
+        player.state().endless_heap = true;
+        let stop = Stop::default();
+        let raised = stop.gives_way.clone();
+        player.simulation.on_event(move |_, event| {
+            raised.fetch_or(event == Event::Searched, Ordering::Relaxed);
+        });
+        let ended = player.engine.detect(&player.simulation.game, false, &stop);
+        assert!(ended.is_err_and(|error| error.is_stopped()));
+        assert_eq!(player.searches().1, 2);
 
-    /* The user opened the same window again meanwhile. */
-    player.state().set_opacity(GUI_OBJECT, 1.0);
-    assert!(player.import().is_ok());
-    assert_eq!(player.searches().1, 2, "the known window is enough");
-    player.state().set_opacity(GUI_OBJECT, 0.0);
-    player.state().endless_heap = false;
-    assert!(player.detect().is_err());
-    assert_eq!(player.searches().1, 3, "the poll does not wait after it");
+        player.state().endless_heap = false;
+        if is_opened_again {
+            player.state().set_opacity(GUI_OBJECT, 1.0);
+            assert!(player.import().is_ok());
+            assert_eq!(player.searches().1, 2, "the known window is enough");
+        } else {
+            assert!(player.detect().is_err());
+            assert_eq!(player.searches().1, 3, "the poll does not wait after it");
+        }
+    }
 }
 
 #[test]

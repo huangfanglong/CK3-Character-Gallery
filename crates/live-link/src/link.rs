@@ -20,8 +20,8 @@ const WRITE_INTERRUPTED: &str = "Live Game Link was interrupted during a write. 
 const WRITE_UNCONFIRMED: &str = "CK3 stopped responding during a write. Check the character in CK3 before saving; the final DNA state is unconfirmed.";
 const MAX_MESSAGE: usize = 600;
 
-/// How long a request may take once it has begun. Only the first search for the open character can
-/// take minutes, in a large game.
+/// How long a request may take once it has begun. The search for the open character may take longer.
+/// It begins with the setup, which reads a lot from the disk, and nobody waits for it.
 const LIMIT: Duration = Duration::from_secs(90);
 const SEARCH_LIMIT: Duration = Duration::from_secs(600);
 
@@ -495,6 +495,20 @@ mod tests {
         has_begun
     }
 
+    /// Lets the poll search forever. Before it begins with that, it has to wait.
+    fn searching_forever(
+        link: &LiveLink,
+        simulation: &Simulation,
+    ) -> Receiver<Result<Target, String>> {
+        let has_begun = endless_search(simulation);
+        let detect = || ask(|reply| link.detect(simulation.game.clone(), true, reply));
+        assert!(wait(&detect()).unwrap_err().contains("waiting to retry"));
+        simulation.pass_seconds(30);
+        let searching = detect();
+        has_begun.recv_timeout(PATIENCE).unwrap();
+        searching
+    }
+
     #[test]
     fn an_action_does_not_wait_for_the_search() {
         let simulation = Simulation::new();
@@ -504,19 +518,22 @@ mod tests {
         let dna = changed_dna(&link, game);
         let statics = STATICS.map(|variable| simulation.state().word(variable));
         type Action<'a> = Box<dyn Fn() -> Result<(), String> + 'a>;
-        let actions: [Action; 3] = [
-            Box::new(|| wait(&ask(|reply| link.import(game.clone(), reply))).map(drop)),
-            Box::new(|| wait(&ask(|reply| link.apply(game.clone(), dna.clone(), reply))).map(drop)),
-            Box::new(|| wait(&ask(|reply| link.undo(game.clone(), reply))).map(drop)),
+        let import = || wait(&ask(|reply| link.import(game.clone(), reply))).map(drop);
+        let apply = || wait(&ask(|reply| link.apply(game.clone(), dna.clone(), reply))).map(drop);
+        let undo = || wait(&ask(|reply| link.undo(game.clone(), reply))).map(drop);
+        // By the time the poll searches, nothing can be undone any more.
+        let expired = Err("The guarded undo window has expired.".to_owned());
+        let actions: [(Action, _); 3] = [
+            (Box::new(import), Ok(())),
+            (Box::new(apply), Ok(())),
+            (Box::new(undo), expired),
         ];
-        for action in actions {
-            let has_begun = endless_search(&simulation);
-            let searching = ask(|reply| link.detect(game.clone(), true, reply));
-            has_begun.recv_timeout(PATIENCE).unwrap();
+        for (action, expected) in actions {
+            let searching = searching_forever(&link, &simulation);
             for (variable, object) in STATICS.into_iter().zip(statics) {
                 simulation.state().put_word(variable, object);
             }
-            assert_eq!(action(), Ok(()));
+            assert_eq!(action(), expected);
             assert!(
                 searching.try_recv().unwrap().is_err(),
                 "it was answered first"
@@ -530,9 +547,7 @@ mod tests {
         let game = &simulation.game;
         let link = link(&simulation);
         link.set_enabled(true);
-        let has_begun = endless_search(&simulation);
-        let older = ask(|reply| link.detect(game.clone(), false, reply));
-        has_begun.recv_timeout(PATIENCE).unwrap();
+        let older = searching_forever(&link, &simulation);
         let newer = ask(|reply| link.detect(game.clone(), false, reply));
         assert!(wait(&older).is_err());
         assert!(newer.try_recv().is_err(), "it goes on");
@@ -567,7 +582,7 @@ mod tests {
         let applied = wait(&ask(|reply| link.apply(game.clone(), dna, reply)));
         assert_eq!(applied.unwrap_err(), TOO_LATE);
         assert!(simulation.state().writes.is_empty());
-        let found = wait(&ask(|reply| link.detect(game.clone(), true, reply)));
+        let found = wait(&searching_forever(&link, &simulation));
         assert_eq!(found.unwrap_err(), TOO_LATE);
         assert!(link.leave_stuck_thread().is_none(), "it is not stuck");
     }

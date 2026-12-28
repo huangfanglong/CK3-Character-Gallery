@@ -92,7 +92,8 @@ Version 3 and 4 recorded WebM. Windows reads the colors of those files by the wr
 `LiveLink` runs one request after the other on its thread: `detect`, `import`, `apply`, `undo`.
 
 1. `image.rs`, `layout.rs` and `x64.rs` find the fields of the running build through its type information and code. What was found is cached for each build.
-2. `session.rs` finds the character whose window is open. A build without static pointers needs a search of the whole memory, at most every 30 seconds.
+2. `session.rs` finds the character whose window is open. One of CK3's variables always leads to an object that tells what CK3 is doing (`STATES` in `image.rs`). In the main menu and while a save loads there is nothing to find. In a running game, pointers lead from there to the window.
+   Only if that fails for 30 seconds, as in a build that keeps its pointers elsewhere, the heap is searched, with longer and longer pauses. The search leaves out graphics memory and everything that is not in RAM. Reading all of it would take minutes and could need more RAM than the computer has.
 3. `catalog.rs` and `genes.rs` read the genes of the game and its enabled mods, in the order the game uses.
 4. `dna.rs` turns the four bytes per gene into text and back.
 
