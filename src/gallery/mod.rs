@@ -245,6 +245,11 @@ pub struct Gallery {
     pub wave: Option<Moment>,
 
     pub portraits: PortraitCache,
+    /// The game hides all of the gallery, so no portrait has to move.
+    hidden: bool,
+    next_hidden_look: f64,
+    /// Whether the gallery is the window with the keyboard.
+    in_front: bool,
     crops: u64,
     /// The portrait that is being taken from the game.
     pub live: Option<LiveCapture>,
@@ -296,6 +301,9 @@ impl Gallery {
             toasts: 0,
             wave: None,
             portraits: PortraitCache::default(),
+            hidden: false,
+            next_hidden_look: 0.0,
+            in_front: false,
             crops: 0,
             live: None,
             captures: 0,
@@ -353,5 +361,5 @@ pub fn poll(s: &mut Gallery, now: f64, tx: &mut Tx) -> bool {
         s.wave = None;
         changed = true;
     }
-    changed | s.poll_settings(now, tx) | s.poll_dock(now, tx)
+    changed | s.look_if_hidden(now, tx) | s.poll_settings(now, tx) | s.poll_dock(now, tx)
 }

@@ -5,7 +5,10 @@ use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetSystemMetrics, GetWindowRect, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
 
 use crate::geometry::Rect;
 
@@ -50,6 +53,19 @@ impl Placement {
                 return Some(Placement { window, client });
             }
         }
+    }
+}
+
+/// The smallest rectangle around all displays, in physical pixels.
+pub(crate) fn screen() -> Rect {
+    let _pixels = PhysicalPixels::enter();
+    // SAFETY: only asks for a number.
+    let metric = |index| unsafe { GetSystemMetrics(index) };
+    Rect {
+        x: metric(SM_XVIRTUALSCREEN),
+        y: metric(SM_YVIRTUALSCREEN),
+        width: metric(SM_CXVIRTUALSCREEN),
+        height: metric(SM_CYVIRTUALSCREEN),
     }
 }
 

@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use archive::{Character, Crop, MAX_PORTRAITS, now};
-use rune::{FileDialogOptions, Image, ImageCache, Pixels, Player, Tx, Waker};
+use rune::{FileDialogOptions, Image, ImageCache, Pixels, Player, Tx, WakeKey, Waker};
 
 use super::{Dialog, Focus, Gallery};
+use crate::windows::own_window;
 
 /// The side of the square in which a portrait is framed, in points.
 pub const STAGE: f32 = 480.0;
@@ -16,6 +17,9 @@ const PORTRAIT: u32 = archive::PORTRAIT_SIZE as u32;
 const MAX_SOURCE_BYTES: u64 = 50 * 1024 * 1024;
 /// How many pictures stay loaded that nothing on screen shows any more.
 const KEPT_PICTURES: usize = 120;
+/// Seconds until the gallery looks again whether the game hides it.
+const HIDDEN_LOOK: f64 = 0.3;
+const HIDDEN_WAKE: WakeKey = WakeKey::new(1);
 
 #[derive(Clone)]
 pub enum Picture {
@@ -289,6 +293,49 @@ impl Gallery {
             .filter(|image| !image.is_empty())?;
         let path = archive::resolve_image(&self.data_dir, image);
         self.portraits.picture(&path, size, scale)
+    }
+
+    /// Whether recorded loops may play now. A dialog in front stops every loop behind it.
+    pub fn loops_play(&self) -> bool {
+        self.dialog.is_none() && !self.hidden
+    }
+
+    /// The gallery came to the front, or another window did.
+    pub fn focus_changed(&mut self, focused: bool, tx: &mut Tx) {
+        self.in_front = focused;
+        if focused {
+            self.set_hidden(false, tx);
+        }
+    }
+
+    /// Looks whether the game hides the gallery while another window is in front. True if that
+    /// has changed.
+    ///
+    /// Rune notices by itself when other windows cover one, and then draws nothing. It leaves out
+    /// windows without a title bar, because many of them can be seen through.
+    pub(super) fn look_if_hidden(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if self.in_front || now < self.next_hidden_look {
+            return false;
+        }
+        let window = own_window(crate::TITLE).map(|window| window as isize);
+        /* A minimized gallery is drawn, and so looks again, as soon as it is back. */
+        let Some(window) = window.filter(|&window| !capture::is_minimized(window)) else {
+            return false;
+        };
+        self.next_hidden_look = now + HIDDEN_LOOK;
+        /* Neither loops that play nor a gallery at rest would make it look again. */
+        tx.wake_at_key(HIDDEN_WAKE, self.next_hidden_look);
+        self.set_hidden(capture::is_behind_game(window), tx)
+    }
+
+    /// Nobody can see the portraits behind the game, so they stand still there.
+    pub(crate) fn set_hidden(&mut self, hidden: bool, tx: &mut Tx) -> bool {
+        let changed = hidden != self.hidden;
+        if changed {
+            self.hidden = hidden;
+            tx.set_animated_images_paused(hidden);
+        }
+        changed
     }
 
     /// The portrait Quick Look shows: the chosen variant, or else the cover.

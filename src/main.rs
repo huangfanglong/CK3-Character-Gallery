@@ -82,6 +82,7 @@ fn app(data_dir: PathBuf, size: (f32, f32)) -> App<Gallery> {
         .titlebar(Titlebar::new(ui::TITLE_BAR))
         .centered()
         .on_key_capture(on_key)
+        .on_focus(|s, focused, tx| s.focus_changed(focused, tx))
         .on_quit(|s, tx| {
             s.commit_title(tx);
             /* When Windows shuts down it ends the program right after this, without the clean-up

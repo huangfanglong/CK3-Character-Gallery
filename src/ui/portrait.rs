@@ -87,8 +87,7 @@ fn fitted(
             .label(label)
             .pixels_fit(image.pixels(), fit),
         Some(Picture::Loop(player)) => {
-            /* A dialog in front stops every loop behind it. */
-            if playing && s.dialog.is_none() {
+            if playing && s.loops_play() {
                 player.play();
             } else {
                 player.pause();

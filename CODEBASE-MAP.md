@@ -45,7 +45,7 @@ When Windows shuts down it ends the program right after the hook `on_quit` in `m
 | `gallery/archive_io.rs` | Background work, opening, saving, settings, import and export |
 | `gallery/library.rs` | Search, filters, sorting, selection, Quick Look |
 | `gallery/edits.rs` | Creating, renaming, moving, copying and deleting |
-| `gallery/portraits.rs` | The cache of pictures and players, cropping, covers, variants |
+| `gallery/portraits.rs` | The cache of pictures and players, their pause behind the game, cropping, covers, variants |
 | `gallery/clipboard.rs` | Pasting pictures and DNA, the DNA workbench |
 | `gallery/reorder.rs` | Dragging cards and collections, also while a search hides some |
 | `gallery/compare.rs`, `appearance.rs`, `keys.rs` | Comparison, colors, keyboard shortcuts |
@@ -117,7 +117,7 @@ The dock allows one action at a time (`LinkWork` in `dock/link.rs`): a second Ap
 ## Tests and releases
 
 - `src/tests/` and `src/dock/tests.rs` drive the real interface without a window: clicks, keys, drags, the clipboard and file dialogs. `Test::break_saving` makes saves fail.
-- The tests of `crates/capture` use windows on a desktop that is never shown.
+- The tests of `crates/capture` use windows on a desktop that is never shown. So does the one for portraits behind the game, with `capture::testing`.
 - The tests of `crates/live-link` read a small simulated game (`simulation.rs`).
 - `.github/workflows/ci.yml` runs all checks for every push. On `main` it publishes the program as a release if there is none for the version in `Cargo.toml` yet. The text of the release is that version's section of the changelog.
 

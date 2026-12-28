@@ -17,13 +17,13 @@ mod pace;
 mod preview;
 mod recorder;
 pub mod settings;
-#[cfg(test)]
-mod testing;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod win;
 
 pub use cursor::{CursorGuard, Guard};
 pub use frame::Frame;
-pub use grabber::{GameWindow, Grabber, game_windows};
+pub use grabber::{GameWindow, Grabber, game_windows, is_behind_game, is_minimized};
 pub use monitor::{Game, Monitor, window_and_picture};
 pub use preview::{Preview, Shown};
 pub use recorder::{Event, Recorder};

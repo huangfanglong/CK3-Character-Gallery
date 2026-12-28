@@ -38,6 +38,14 @@ impl Rect {
     pub fn contains(self, x: i32, y: i32) -> bool {
         (self.x..self.right()).contains(&x) && (self.y..self.bottom()).contains(&y)
     }
+
+    /// Whether this covers everything of another one that is on the screen.
+    pub fn hides(self, other: Rect, screen: Rect) -> bool {
+        self.x <= other.x.max(screen.x)
+            && self.y <= other.y.max(screen.y)
+            && self.right() >= other.right().min(screen.right())
+            && self.bottom() >= other.bottom().min(screen.bottom())
+    }
 }
 
 /// A place in a view, in the view's own units.
@@ -531,5 +539,30 @@ mod tests {
         assert_eq!((rect.right(), rect.bottom()), (10, 15));
         assert!(rect.contains(-20, 10) && rect.contains(9, 14));
         assert!(!rect.contains(10, 12) && !rect.contains(0, 15) && !rect.contains(-21, 12));
+    }
+
+    #[test]
+    fn a_rectangle_hides_what_the_screen_shows_of_another_one() {
+        let area = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        // The game fills the left one of two displays.
+        let (screen, game) = (area(0, 0, 4480, 1440), area(0, 0, 2560, 1440));
+        for (x, y, is_hidden, place) in [
+            (509, 106, true, "in the middle"),
+            (0, 479, true, "in a corner"),
+            (-600, 900, true, "partly off the screen"),
+            (400, -8, true, "with an edge above the screen"),
+            (1900, 100, false, "half on the other display"),
+            (2600, 100, false, "on the other display"),
+        ] {
+            let other = area(x, y, 1542, 961);
+            assert_eq!(game.hides(other, screen), is_hidden, "{place}");
+        }
+        assert!(game.hides(game, screen));
+        assert!(!area(600, 200, 1600, 900).hides(area(509, 106, 1542, 961), screen));
     }
 }

@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::iter::successors;
 use std::ptr::null_mut;
 use std::thread;
 use std::time::Duration;
@@ -12,13 +13,15 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, IsIconic, IsWindowVisible, PW_RENDERFULLCONTENT,
+    EnumWindows, GW_HWNDPREV, GetWindow, GetWindowTextW, IsIconic, IsWindowVisible,
+    PW_RENDERFULLCONTENT,
 };
 use windows_sys::core::BOOL;
 
 use crate::frame::Frame;
 use crate::geometry::{Crop, Rect, Size};
-use crate::win::{PhysicalPixels, Placement};
+use crate::monitor::window_and_picture;
+use crate::win::{PhysicalPixels, Placement, screen};
 
 const GAME_TITLE: &str = "crusader kings iii";
 
@@ -43,25 +46,10 @@ pub struct GameWindow {
 /// with the one in front.
 pub fn game_windows() -> Vec<GameWindow> {
     unsafe extern "system" fn add(hwnd: HWND, windows: LPARAM) -> BOOL {
-        let mut title = [0; 512];
-        let mut cloaked = 0u32;
-        // SAFETY: `EnumWindows` passes on the pointer from below, which nothing else uses
-        // meanwhile. The other pointers belong to local values of the given sizes.
-        unsafe {
-            let cloaked_ptr = (&raw mut cloaked).cast::<c_void>();
-            let size = size_of_val(&cloaked) as u32;
-            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, cloaked_ptr, size);
-            if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && cloaked == 0 {
-                let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-                let title = String::from_utf16_lossy(&title[..length as usize]);
-                if title.to_lowercase().contains(GAME_TITLE) {
-                    let windows = &mut *(windows as *mut Vec<GameWindow>);
-                    windows.push(GameWindow {
-                        hwnd: hwnd as isize,
-                        title,
-                    });
-                }
-            }
+        if let Some(window) = as_game(hwnd) {
+            // SAFETY: `EnumWindows` passes on the pointer from below, which nothing else uses
+            // meanwhile.
+            unsafe { &mut *(windows as *mut Vec<GameWindow>) }.push(window);
         }
         1
     }
@@ -71,8 +59,51 @@ pub fn game_windows() -> Vec<GameWindow> {
     windows
 }
 
+/// Describes a window if its title names the game and it is neither hidden nor minimized.
+fn as_game(hwnd: HWND) -> Option<GameWindow> {
+    let mut title = [0; 512];
+    let mut cloaked = 0u32;
+    // SAFETY: Windows accepts any value as a window. The pointers belong to local values of the
+    // given sizes.
+    let length = unsafe {
+        let cloaked_ptr = (&raw mut cloaked).cast::<c_void>();
+        let size = size_of_val(&cloaked) as u32;
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, cloaked_ptr, size);
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || cloaked != 0 {
+            return None;
+        }
+        GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32)
+    };
+    let title = String::from_utf16_lossy(&title[..length as usize]);
+    let is_game = title.to_lowercase().contains(GAME_TITLE);
+    is_game.then_some(GameWindow {
+        hwnd: hwnd as isize,
+        title,
+    })
+}
+
+/// Whether the game lies over everything of a window that is on the screen.
+pub fn is_behind_game(hwnd: isize) -> bool {
+    // There are never that many windows. Their order can change while this goes through them.
+    const MAX_WINDOWS: usize = 2000;
+    let above = |hwnd: &HWND| {
+        // SAFETY: Windows accepts any value here.
+        let above = unsafe { GetWindow(*hwnd, GW_HWNDPREV) };
+        (!above.is_null()).then_some(above)
+    };
+    let Some((window, _)) = window_and_picture(hwnd) else {
+        return false;
+    };
+    let screen = screen();
+    successors(above(&(hwnd as HWND)), above)
+        .take(MAX_WINDOWS)
+        .filter_map(as_game)
+        .filter_map(|game| window_and_picture(game.hwnd))
+        .any(|(game, _)| game.hides(window, screen))
+}
+
 /// Whether the window is minimized and therefore has no picture.
-pub(crate) fn is_minimized(hwnd: isize) -> bool {
+pub fn is_minimized(hwnd: isize) -> bool {
     // SAFETY: Windows accepts any value here.
     unsafe { IsIconic(hwnd as HWND) != 0 }
 }
@@ -342,11 +373,14 @@ impl Drop for Canvas {
 mod tests {
     use super::*;
     use crate::testing::window::{CORNERS, TestWindow, corners, create, wide};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
     use windows_sys::Win32::System::Threading::{
         GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, SW_MINIMIZE, ShowWindow, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        DestroyWindow, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, SW_MAXIMIZE, SW_MINIMIZE,
+        SWP_NOACTIVATE, SetWindowPos, ShowWindow, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        WS_VISIBLE,
     };
 
     fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
@@ -522,5 +556,52 @@ mod tests {
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.contains(&expected(game, "Crusader Kings III")));
         assert!(found.contains(&expected(borderless, "CRUSADER KINGS III (debug)")));
+    }
+
+    #[test]
+    fn a_window_is_behind_the_game_if_nothing_of_it_shows() {
+        let desktop = TestWindow::open("Test", 100, 50, corners);
+        let checks = desktop.spawn(|| {
+            let open = |title: &str, style| create(&wide(title), style | WS_VISIBLE, 400, 300);
+            let put = |window: HWND, above, x, y, width, height| unsafe {
+                SetWindowPos(window, above, x, y, width, height, SWP_NOACTIVATE);
+            };
+            let window = open("Gallery", WS_OVERLAPPEDWINDOW);
+            let is_behind = || is_behind_game(window as isize);
+            put(window, HWND_TOP, 120, 80, 400, 300);
+
+            let other = open("Another program", WS_POPUP);
+            put(other, HWND_TOP, 100, 60, 700, 500);
+            assert!(!is_behind(), "there is no game");
+            let game = open("Crusader Kings III", WS_POPUP);
+            put(game, HWND_TOP, 100, 60, 700, 500);
+            assert!(is_behind(), "the game covers it");
+            put(other, HWND_TOP, 100, 60, 700, 500);
+            assert!(is_behind(), "another program is in front of the game");
+            put(game, HWND_BOTTOM, 100, 60, 700, 500);
+            assert!(!is_behind(), "the game is behind it");
+            put(game, HWND_TOP, 200, 60, 700, 500);
+            assert!(!is_behind(), "the left side shows");
+            put(game, HWND_TOP, 100, 60, 700, 200);
+            assert!(!is_behind(), "the lower part shows");
+            put(game, HWND_TOP, 100, 60, 700, 500);
+            for (cloaked, is_shown) in [(1, false), (0, true)] {
+                let (data, size) = ((&raw const cloaked).cast(), size_of_val(&cloaked) as u32);
+                unsafe { DwmSetWindowAttribute(game, DWMWA_CLOAK as u32, data, size) };
+                assert_eq!(is_behind(), is_shown, "as on another virtual desktop");
+            }
+
+            let all = screen();
+            put(game, HWND_TOPMOST, all.x, all.y, all.width, all.height);
+            put(window, HWND_TOP, all.x - 200, all.y + 100, 400, 300);
+            assert!(is_behind(), "the left side is off the screen");
+            unsafe { ShowWindow(window, SW_MAXIMIZE) };
+            assert!(is_behind(), "both fill the screen");
+            for hwnd in [window, other, game] {
+                unsafe { DestroyWindow(hwnd) };
+            }
+            assert!(!is_behind(), "the window is gone");
+        });
+        checks.join().unwrap();
     }
 }

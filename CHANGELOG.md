@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Portraits taken from CK3 no longer contain a black picture when Windows delivers one for a moment.
 - Import, Apply and Undo no longer wait for a long search of CK3, or fail because of it.
 - A game dock that you turned off no longer appears when its settings are in use at launch.
+- Animated portraits no longer keep playing while a borderless CK3 covers the gallery.
 - The README names the folder of your archive correctly.
 
 ### Removed

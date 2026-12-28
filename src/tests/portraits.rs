@@ -1,6 +1,13 @@
 //! Adding, framing, choosing and deleting portraits.
 
-use rune::{ClipboardImage, Key};
+use capture::testing::video;
+use capture::testing::window::{TestWindow, create, wide};
+use rune::{ClipboardImage, Key, PlayerState};
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DestroyWindow, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE, ShowWindow,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+};
 
 use super::*;
 use crate::gallery::{Dialog, Picture, PictureSize, Source};
@@ -55,6 +62,12 @@ fn files(s: &Gallery) -> usize {
 }
 
 fn with_portraits(id: &str, count: usize) -> Test {
+    let png = |index| [&b"\x89PNG"[..], &[index as u8]].concat();
+    with_files(id, "png", &(0..count).map(png).collect::<Vec<_>>())
+}
+
+/// A gallery in which this character has these files as portraits.
+fn with_files(id: &str, extension: &str, files: &[Vec<u8>]) -> Test {
     let mut collections = court();
     let place = collections[0]
         .characters
@@ -62,9 +75,8 @@ fn with_portraits(id: &str, count: usize) -> Test {
         .position(|c| c.id == id)
         .unwrap();
     Test::unopened(|data_dir| {
-        for index in 0..count {
-            let bytes = [&b"\x89PNG"[..], &[index as u8]].concat();
-            let file = archive::save_portrait(data_dir, id, &bytes, "png").unwrap();
+        for bytes in files {
+            let file = archive::save_portrait(data_dir, id, bytes, extension).unwrap();
             collections[0].characters[place]
                 .images
                 .push(file.display().to_string());
@@ -368,6 +380,104 @@ fn deleting_a_character_deletes_its_portraits() {
     test.press(Key::Enter);
     test.says("Character record deleted.");
     test.until("the files are gone", |s| files(s) == 0);
+}
+
+/// The gallery and the game as real windows, on a desktop that nobody sees.
+#[test]
+fn portraits_stand_still_behind_the_game() {
+    /// Whether the portraits move after this time, and whether the gallery will look again.
+    fn after(test: &mut Test, seconds: f64) -> (bool, bool) {
+        test.rt.frame_after_gap(seconds);
+        let moves = test.s().loops_play();
+        assert_eq!(test.rt.animated_images_paused(), !moves);
+        (moves, test.rt.next_wake().is_some())
+    }
+    let desktop = TestWindow::open("Another program", 100, 50, |_| {});
+    let checks = desktop.spawn(|| {
+        let mut test = with_portraits("m", 1);
+        let open = |title, style, width| create(&wide(title), style | WS_VISIBLE, width, width / 2);
+        let show = |window: HWND, how| unsafe {
+            ShowWindow(window, how);
+        };
+        let gallery = open(crate::TITLE, WS_OVERLAPPEDWINDOW, 400);
+        assert_eq!(after(&mut test, 0.0), (true, true), "there is no game");
+        let game = open("Crusader Kings III", WS_POPUP, 700);
+        assert_eq!(after(&mut test, 0.5), (false, true), "the game covers it");
+        show(game, SW_HIDE);
+        assert_eq!(after(&mut test, 0.5), (true, true), "the game is gone");
+        show(game, SW_SHOWNA);
+        assert_eq!(after(&mut test, 0.5), (false, true), "the game is back");
+
+        test.rt.window_focus(true);
+        assert!(after(&mut test, 0.0).0, "the gallery comes to the front");
+        assert_eq!(after(&mut test, 0.5), (true, false), "it stays there");
+        test.rt.window_focus(false);
+        assert_eq!(after(&mut test, 0.0), (false, true), "the game is in front");
+
+        show(gallery, SW_SHOWMINNOACTIVE);
+        assert!(!after(&mut test, 0.5).1, "nobody sees the gallery");
+        show(gallery, SW_SHOWNOACTIVATE);
+        assert_eq!(after(&mut test, 0.01), (true, true), "it covers the game");
+        for window in [gallery, game] {
+            unsafe { DestroyWindow(window) };
+        }
+    });
+    checks.join().unwrap();
+}
+
+/// How many pictures of the GIF follow each other within a second, which passes at once.
+fn pictures_in_a_second(test: &mut Test) -> usize {
+    /* Rune wakes up for each of them. */
+    let mut due = test.rt.wake_deadline();
+    let steps = (0..100).filter(|_| {
+        test.rt.frame_after_gap(0.01);
+        let last = std::mem::replace(&mut due, test.rt.wake_deadline());
+        last.zip(due).is_some_and(|(last, due)| due > last + 0.01)
+    });
+    steps.count()
+}
+
+#[test]
+fn a_gif_stands_still_while_the_gallery_is_hidden() {
+    let mut test = with_files("m", "gif", &[gif()]);
+    let start = Instant::now();
+    while test.rt.wake_deadline().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(8), "it never moves");
+        std::thread::sleep(Duration::from_millis(2));
+        test.frames();
+    }
+    let pictures = [false, true, false].map(|hidden| {
+        test.rt.update(move |s, tx| {
+            s.set_hidden(hidden, tx);
+        });
+        test.rt.frame_after_gap(0.0);
+        pictures_in_a_second(&mut test)
+    });
+    assert_eq!(pictures, [10, 0, 10], "two take 80 and 120 milliseconds");
+}
+
+#[test]
+fn a_recorded_loop_stands_still_while_the_gallery_is_hidden() {
+    let Some(video) = video() else { return };
+    let mut test = with_files("m", "mp4", &[video]);
+    let file = images(&test, "m").remove(0);
+    let picture = test.s().portraits.picture(&file, PictureSize::Card, 1.0);
+    let Some(Picture::Loop(player)) = picture else {
+        panic!("the loop is not there");
+    };
+    let start = Instant::now();
+    while player.state() == PlayerState::Loading {
+        assert!(start.elapsed() < Duration::from_secs(8), "it never loads");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let plays = [false, true, false].map(|hidden| {
+        test.rt.update(move |s, tx| {
+            s.set_hidden(hidden, tx);
+        });
+        test.frames();
+        player.is_playing()
+    });
+    assert_eq!(plays, [true, false, true], "{:?}", player.state());
 }
 
 #[test]
