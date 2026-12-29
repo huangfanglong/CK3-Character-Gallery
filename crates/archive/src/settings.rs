@@ -59,14 +59,15 @@ impl Settings {
     /// Reads the settings. As long as there is no usable file, they are taken over from the
     /// Chromium profile of version 4 if one is given.
     ///
-    /// An error means that the file exists but cannot be read now, because another program uses
-    /// it. The user's choices are still in there, so nothing may be saved until this works. The
-    /// error is the message for a change that is made in the meantime.
+    /// An error means that the file or the profile exists but cannot be read now, because another
+    /// program uses it. The user's choices are still in there, so nothing may be saved until this
+    /// works. The error is the message for a change that is made in the meantime.
     pub fn load(data_dir: &Path, old_profile: Option<&Path>) -> Result<Self, String> {
         if let Some(value) = read_settings(data_dir, GALLERY_FILE, "gallery")? {
             return Ok(Self::from_json(&value));
         }
-        let Some(settings) = old_profile.and_then(Self::from_old_profile) else {
+        let settings = old_profile.map(Self::from_old_profile).transpose()?;
+        let Some(settings) = settings.flatten() else {
             return Ok(Self::default());
         };
         // If this fails, the next start takes them over again.
@@ -112,8 +113,8 @@ impl Settings {
     }
 
     /// `None` if there is nothing to take over.
-    fn from_old_profile(profile: &Path) -> Option<Self> {
-        let stored = read_local_storage(profile).ok()?;
+    fn from_old_profile(profile: &Path) -> Result<Option<Self>, String> {
+        let stored = read_local_storage(profile).map_err(|_| in_use("gallery"))?;
         // All of these values are JSON.
         let fields: Map<String, Value> = [
             ("favorites", "ck3-favorites"),
@@ -129,7 +130,7 @@ impl Settings {
             Some((key.to_owned(), parse_json(stored.get(old_key)?.as_bytes())?))
         })
         .collect();
-        (!fields.is_empty()).then(|| Self::from_json(&fields.into()))
+        Ok((!fields.is_empty()).then(|| Self::from_json(&fields.into())))
     }
 }
 
@@ -268,13 +269,15 @@ fn collection_name(name: &str) -> String {
 
 /// `None` if there is no such file. A damaged one holds nothing to protect and counts as missing.
 fn read_settings(data_dir: &Path, name: &str, subject: &str) -> Result<Option<Value>, String> {
-    let bytes = read_existing(&data_dir.join(name)).map_err(|_| {
-        format!(
-            "Nothing was saved, because another program is using your {subject} settings. Try again in a moment."
-        )
-    })?;
+    let bytes = read_existing(&data_dir.join(name)).map_err(|_| in_use(subject))?;
     let value = bytes.and_then(|bytes| parse_json(&bytes));
     Ok(value.filter(Value::is_object))
+}
+
+fn in_use(subject: &str) -> String {
+    format!(
+        "Nothing was saved, because another program is using your {subject} settings. Try again in a moment."
+    )
 }
 
 fn write_settings(data_dir: &Path, name: &str, content: &Value) -> Result<(), String> {

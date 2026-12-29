@@ -95,6 +95,12 @@ fn collect(project: &Path) -> Result<String, String> {
         &project.join("assets/DISTORTION-WAVES-LICENSE.txt"),
         "distortion-waves 0.1.0".into(),
     )?;
+    /* Rune falls back to a font that it brings along. The license of that one lies beside the
+    font, not beside the package. */
+    if let Some(fonts) = packages.iter().find(|p| p.name == "rune-text-fonts") {
+        let license = fonts.folder.join("assets/Inter-LICENSE.txt");
+        add(&license, "Inter".into())?;
+    }
     for package in &packages {
         let files = license_files(package);
         if files.is_empty() {
@@ -256,6 +262,15 @@ fn read(file: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::is_allowed;
+
+    #[test]
+    fn the_fonts_in_the_program_are_listed() {
+        let list = include_str!("../../../assets/LICENSES.txt");
+        for font in ["Manrope", "Inter"] {
+            let owner = format!("The {font} Project Authors");
+            assert!(list.contains(&owner), "the license of {font} is missing");
+        }
+    }
 
     #[test]
     fn a_license_is_allowed_if_one_may_choose_an_allowed_one() {

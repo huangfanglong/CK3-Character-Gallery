@@ -1,8 +1,9 @@
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
-use archive::{Character, Collection, Opened, SortMode, open, save};
+use archive::{Character, Collection, Opened, Saved, SortMode, open, save};
 use serde_json::{Value, json};
 
 use crate::{TestFolder, names_in, read_json};
@@ -30,6 +31,24 @@ fn names(opened: &Opened) -> Vec<&str> {
         .iter()
         .map(|collection| collection.name.as_str())
         .collect()
+}
+
+/// Opens a file like a program that lets others at most read it.
+fn hold(path: &Path, others_may_read: bool) -> File {
+    let share = u32::from(others_may_read);
+    File::options()
+        .read(true)
+        .share_mode(share)
+        .open(path)
+        .unwrap()
+}
+
+/// How many recovery copies there are.
+fn copies(data_dir: &Path) -> usize {
+    let names = names_in(data_dir).into_iter();
+    names
+        .filter(|name| name.contains(".corrupt-") && !name.ends_with(".txt"))
+        .count()
 }
 
 fn recovery_name(opened: &Opened) -> String {
@@ -81,6 +100,14 @@ fn an_unreadable_archive_stays_if_it_cannot_be_replaced() {
     fs::create_dir(folder.join("galleries.json.tmp")).unwrap();
     assert!(open(&folder).is_err());
     fs::remove_dir(folder.join("galleries.json.tmp")).unwrap();
+
+    // There is an archive at every moment, even if the new one never comes.
+    let held = hold(&folder.join("galleries.json"), true);
+    assert!(open(&folder).is_err());
+    drop(held);
+    assert_eq!(names_in(&folder), ["galleries.json", "images"]);
+    let content = fs::read_to_string(folder.join("galleries.json"));
+    assert_eq!(content.unwrap(), "{ broken");
     assert!(
         open(&folder).unwrap().warning.is_some(),
         "The user still reads about it."
@@ -557,28 +584,63 @@ fn saving_replaces_the_archive_completely_or_not_at_all() {
     assert_eq!(open(&folder).unwrap().collections, [court]);
 }
 
+/// The change is taken back then, so what the copy contains is not deleted either.
+#[test]
+fn a_recovery_copy_stays_when_the_archive_cannot_be_saved() {
+    let folder = TestFolder::new();
+    let damaged = json!([{ "name": "Court", "characters": [{ "id": "a", "name": "Astrid" }, 7] }]);
+    let mut collections = open_json(&folder, &damaged).collections;
+    collections[0].characters.clear();
+    for others_may_read in [true, false] {
+        let held = hold(&folder.join("galleries.json"), others_may_read);
+        assert!(save(&folder, &collections).is_err());
+        assert_eq!(copies(&folder), 1, "others may read: {others_may_read}");
+        drop(held);
+    }
+    assert_eq!(save(&folder, &collections).unwrap().copies_removed, 1);
+}
+
+#[test]
+fn a_recovery_copy_in_use_does_not_undo_a_save() {
+    let folder = TestFolder::new();
+    let damaged = json!([{ "name": "Court", "characters": [{ "id": "a", "name": "Astrid" }, 7] }]);
+    let opened = open_json(&folder, &damaged);
+    let name = recovery_name(&opened);
+    let mut collections = opened.collections;
+    collections[0].characters.clear();
+    let held = hold(&folder.join(&name), true);
+    let saved = save(&folder, &collections).unwrap();
+    assert_eq!(saved.copies_removed, 0);
+    let problem = saved.problem.expect("the user has to know");
+    assert!(problem.contains(&name), "{problem}");
+    drop(held);
+    assert_eq!(open(&folder).unwrap().collections, collections);
+}
+
 #[test]
 fn recovery_copies_do_not_outlive_what_the_user_deletes() {
     let folder = TestFolder::new();
     let private = json!({ "id": "private", "name": "Private record", "note": "private note" });
     let damaged = json!([{ "name": "Private Court", "characters": [private, { "id": "broken", "name": "Broken", "dna": 5 }] }]);
-    let copies = || {
-        let names = names_in(&folder).into_iter();
-        names.filter(|name| name.contains(".corrupt-")).count()
+    let removes = |copies_removed| {
+        Ok(Saved {
+            copies_removed,
+            problem: None,
+        })
     };
 
     let mut collections = open_json(&folder, &damaged).collections;
     collections[0].characters[0].note = "edited note".into();
-    assert_eq!(save(&folder, &collections), Ok(0));
+    assert_eq!(save(&folder, &collections), removes(0));
     assert_eq!(
-        copies(),
+        copies(&folder),
         1,
         "An edit that removes nothing leaves the copy alone."
     );
     collections[0].characters.clear();
-    assert_eq!(save(&folder, &collections), Ok(1));
+    assert_eq!(save(&folder, &collections), removes(1));
     assert_eq!(
-        copies(),
+        copies(&folder),
         0,
         "A deleted character must not survive in a copy."
     );
@@ -586,8 +648,8 @@ fn recovery_copies_do_not_outlive_what_the_user_deletes() {
     let mut collections = open_json(&folder, &damaged).collections;
     collections[0].name = "Renamed Court".into();
     assert_eq!(
-        (save(&folder, &collections), copies()),
-        (Ok(1), 0),
+        (save(&folder, &collections), copies(&folder)),
+        (removes(1), 0),
         "Neither must an old name."
     );
 
@@ -600,7 +662,7 @@ fn recovery_copies_do_not_outlive_what_the_user_deletes() {
     .unwrap();
     assert_eq!(
         save(&folder, &collections),
-        Ok(1),
+        removes(1),
         "Nobody knows what the archive contained."
     );
     assert_eq!(

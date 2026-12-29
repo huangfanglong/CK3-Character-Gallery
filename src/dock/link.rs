@@ -14,17 +14,20 @@ use crate::gallery::{Dialog, Gallery};
 /// Seconds between two looks for the open character.
 const DETECT_INTERVAL: f64 = 1.0;
 
-/// How often the dock looks whether the link is stuck while it waits for an answer.
-const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the dock looks whether something is stuck while it waits for an answer.
+pub(super) const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Seconds after which Apply no longer waits for the clipboard. The program that owns it can hang.
-const CLIPBOARD_LIMIT: f64 = 10.0;
+/// Seconds after which the dock no longer waits for the clipboard. The program that owns it can
+/// hang.
+pub(super) const CLIPBOARD_LIMIT: f64 = 10.0;
 
 /// The DNA in the clipboard, known only while the dock is visible.
 #[derive(Default)]
 pub struct Clipboard {
-    /// The number Windows gave the contents that were read last.
-    sequence: Option<u32>,
+    /// The number Windows gave the contents that were asked for last.
+    pub sequence: Option<u32>,
+    /// When that was, as long as there is no answer.
+    asked_at: Option<f64>,
     pub dna: Option<String>,
     /// "Persistent" or "Base64" if the link can write it to the game.
     kind: Option<&'static str>,
@@ -32,6 +35,7 @@ pub struct Clipboard {
 
 impl Clipboard {
     fn read(&mut self, text: &str) {
+        self.asked_at = None;
         let dna = text.trim();
         self.dna = archive::is_valid_dna(dna).then(|| dna.to_owned());
         let kind = |dna: &str| {
@@ -191,13 +195,20 @@ impl Gallery {
         })
     }
 
-    pub(super) fn look_at_clipboard(&mut self, tx: &mut Tx) {
+    pub(super) fn look_at_clipboard(&mut self, now: f64, tx: &mut Tx) {
         // SAFETY: only asks for a number.
         let sequence = unsafe { GetClipboardSequenceNumber() };
-        if self.dock.clipboard.sequence == Some(sequence) {
+        let clipboard = &mut self.dock.clipboard;
+        if clipboard.sequence == Some(sequence) {
+            let gives_no_answer = |asked_at| now >= asked_at + CLIPBOARD_LIMIT;
+            if clipboard.dna.is_some() && clipboard.asked_at.is_some_and(gives_no_answer) {
+                /* Nobody knows what was copied, but the DNA from before is gone. */
+                (clipboard.dna, clipboard.kind) = (None, None);
+                self.publish_dock();
+            }
             return;
         }
-        self.dock.clipboard.sequence = Some(sequence);
+        (clipboard.sequence, clipboard.asked_at) = (Some(sequence), Some(now));
         tx.read_clipboard(move |s: &mut Gallery, content, _| {
             if s.dock.clipboard.sequence != Some(sequence) {
                 return;

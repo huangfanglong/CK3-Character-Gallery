@@ -167,9 +167,11 @@ impl Gallery {
         });
     }
 
-    /// Forgets the selection, or selects another character from the start.
+    /// Forgets the selection, or selects another character from the start. What is being typed
+    /// is taken over first, because its field can go before it notices that it is left.
     pub fn select(&mut self, id: Option<String>, tx: &mut Tx) {
         self.commit_title(tx);
+        self.finish_rename(tx);
         self.rename = None;
         if let Some(place) = id.as_deref().and_then(|id| self.find(id)) {
             self.open = self.collections[place.collection].name.clone();

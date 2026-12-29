@@ -184,6 +184,26 @@ fn a_damaged_archive_is_reported_and_its_copy_goes_with_the_deleted_record() {
 }
 
 #[test]
+fn the_user_hears_about_a_copy_that_cannot_be_deleted() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut holder = None;
+    let mut test = Test::unopened(|data_dir| {
+        archive::save(data_dir, &court()).unwrap();
+        let copy = data_dir.join("galleries.json.corrupt-1");
+        fs::write(&copy, "an older archive").unwrap();
+        let mut held = fs::OpenOptions::new();
+        holder = Some(held.read(true).share_mode(1).open(copy).unwrap());
+    })
+    .opened();
+    test.click("card-m");
+    test.press(Key::Delete);
+    test.press(Key::Enter);
+    test.says("a recovery copy still contains what you removed");
+    assert_eq!(test.saved()[0].characters.len(), 2);
+    drop(holder);
+}
+
+#[test]
 fn settings_in_use_are_not_overwritten() {
     use std::os::windows::fs::OpenOptionsExt;
     let mut holder = None;

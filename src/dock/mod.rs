@@ -10,6 +10,7 @@ mod view;
 mod window;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use archive::{DockPosition, DockPreferences, LiveLink as LinkChoice};
 use capture::{CursorGuard, Game, Guard, Monitor};
@@ -25,6 +26,16 @@ pub use window::Surface;
 
 /// How often the clipboard is looked at while the dock is visible.
 const LOOK_INTERVAL_MS: u64 = 400;
+
+/// How often the dock looks what is in front after it lost the keyboard, and for how many
+/// seconds at most.
+const FRONT_INTERVAL: Duration = Duration::from_millis(50);
+const FRONT_LIMIT: f64 = 3.0;
+
+/// Whether the user left the game, judged by the window in front. For a moment there can be none.
+fn is_left(front: Option<isize>, game: isize, waited: f64) -> bool {
+    front.map_or(waited >= FRONT_LIMIT, |front| front != game)
+}
 
 /// What the dock shows below its bar.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -121,6 +132,12 @@ pub enum Command {
     RetryLink,
 }
 
+struct Editing {
+    game: Game,
+    /// When the dock lost the keyboard, until it is known what is in front instead.
+    left_at: Option<f64>,
+}
+
 #[derive(Default)]
 pub struct Dock {
     prefs: DockPreferences,
@@ -138,12 +155,14 @@ pub struct Dock {
     /// The game while it is in front.
     game: Option<Game>,
     /// The game behind the dock while a text field of the dock has the keyboard.
-    editing: Option<Game>,
+    editing: Option<Editing>,
     panel: Panel,
     /// A new character is being saved or taken back.
     saving: bool,
     draft: Option<Draft>,
     drafts: u64,
+    /// Quick add while it waits for the clipboard: its number, and when it stops waiting.
+    adding: Option<(u64, f64)>,
     clipboard: Clipboard,
     target: Option<Target>,
     detecting: bool,
@@ -183,7 +202,8 @@ impl Dock {
 
     /// The game the dock belongs to, also while one of its text fields has the keyboard.
     fn game(&self) -> Option<&Game> {
-        self.game.as_ref().or(self.editing.as_ref())
+        let editing = self.editing.as_ref().map(|editing| &editing.game);
+        self.game.as_ref().or(editing)
     }
 
     /// False while another program holds the file with the user's settings.
@@ -193,7 +213,7 @@ impl Dock {
 
     /// Whether something runs that the next command has to wait for.
     fn is_busy(&self) -> bool {
-        self.saving || self.link_work.is_some()
+        self.saving || self.adding.is_some() || self.link_work.is_some()
     }
 
     /// Ends everything that works for the dock. Dropping the link waits for a change of DNA that
@@ -314,6 +334,7 @@ impl Gallery {
         self.dock.resumed = true;
         self.dock.target = None;
         self.dock.clipboard = Clipboard::default();
+        self.dock.adding = None;
         if self
             .live
             .as_ref()
@@ -329,10 +350,12 @@ impl Gallery {
     /// A text field of the dock takes the keyboard from the game, or gives it back.
     pub fn dock_editing(&mut self, editing: bool) {
         if editing {
-            if let Some(game) = self.dock.game.clone().or(self.dock.editing.take()) {
-                self.dock.editing = Some(game);
-            }
-        } else if let Some(game) = self.dock.editing.take() {
+            let game = self.dock.game().cloned();
+            self.dock.editing = game.map(|game| Editing {
+                game,
+                left_at: None,
+            });
+        } else if let Some(Editing { game, .. }) = self.dock.editing.take() {
             window::let_go_of_keyboard();
             let restored = self
                 .dock
@@ -348,12 +371,33 @@ impl Gallery {
         self.publish_dock();
     }
 
-    /// The dock lost the keyboard without giving it back: the user went to another program.
+    /// The dock lost the keyboard without giving it back: the user clicked into the game, or went
+    /// to another program.
     pub fn dock_left(&mut self, tx: &mut Tx) {
-        if self.dock.editing.take().is_some() && self.dock.game.is_none() {
-            self.game_lost(tx);
-            self.publish_dock();
+        if self.dock.game.is_some() {
+            self.dock.editing = None;
+        } else if let Some(editing) = &mut self.dock.editing {
+            editing.left_at = Some(tx.clock());
+            self.settle_leaving(tx.clock(), tx);
         }
+    }
+
+    /// Finds out which of the two it was. In the game, the monitor reports it any moment.
+    fn settle_leaving(&mut self, now: f64, tx: &mut Tx) {
+        let Some(Editing {
+            game,
+            left_at: Some(left_at),
+        }) = &self.dock.editing
+        else {
+            return;
+        };
+        let front = self.dock.monitor.as_ref().and_then(Monitor::front);
+        if !is_left(front, game.hwnd, now - left_at) {
+            return tx.wake_after(FRONT_INTERVAL);
+        }
+        self.dock.editing = None;
+        self.game_lost(tx);
+        self.publish_dock();
     }
 
     pub fn dock_command(&mut self, command: Command, tx: &mut Tx) {
@@ -489,11 +533,13 @@ impl Gallery {
         if compact && self.dock.prefs.enabled && self.dock.surface.is_some() {
             if now >= self.dock.next_look {
                 self.dock.next_look = now + LOOK_INTERVAL_MS as f64 / 1000.0;
-                self.look_at_clipboard(tx);
+                self.look_at_clipboard(now, tx);
                 self.look_for_target(now);
             }
-            tx.wake_after(std::time::Duration::from_millis(LOOK_INTERVAL_MS));
+            tx.wake_after(Duration::from_millis(LOOK_INTERVAL_MS));
         }
+        self.settle_leaving(now, tx);
+        self.watch_quick_add(now, tx);
         self.watch_link(now, tx);
         if std::mem::take(&mut self.dock_changed) {
             self.publish_dock();

@@ -254,22 +254,32 @@ fn an_unusable_old_profile_means_defaults() {
     let load = |profile: &Path| Settings::load(&data_dir, Some(profile)).unwrap();
     assert_eq!(load(&folder.join("missing")), Settings::default());
     assert_eq!(load(&old_profile(&folder, &[])), Settings::default());
-
-    let profile = old_profile(&folder, &[("000003.log", LOG)]);
-    let held = hold(
-        &profile
-            .join("Local Storage")
-            .join("leveldb")
-            .join("000003.log"),
-    );
-    assert_eq!(load(&profile), Settings::default());
-    drop(held);
     assert!(!data_dir.exists());
-    assert_eq!(
-        load(&profile),
-        settings_of_version_4(),
-        "The next start takes them over."
-    );
+
+    // Windows never lets anyone read a folder like a file, so waiting for that would not help.
+    let profile = old_profile(&folder, &[("000003.log", LOG)]);
+    let database = profile.join("Local Storage").join("leveldb");
+    fs::create_dir(database.join("000004.log")).unwrap();
+    assert_eq!(load(&profile), settings_of_version_4());
+}
+
+/// Otherwise the first change would save the defaults, and the old settings would never be read
+/// again.
+#[test]
+fn an_old_profile_in_use_is_waited_for() {
+    let folder = TestFolder::new();
+    let data_dir = folder.join("data");
+    let files = [("000005.ldb", TABLE), ("000006.log", LOG_AFTER_TABLE)];
+    let profile = old_profile(&folder, &files);
+    for (name, _) in files {
+        let held = hold(&profile.join("Local Storage").join("leveldb").join(name));
+        let error = Settings::load(&data_dir, Some(&profile)).unwrap_err();
+        assert!(error.contains("another program is using"), "{error}");
+        assert!(!data_dir.exists(), "nothing is saved for {name}");
+        drop(held);
+    }
+    let settings = Settings::load(&data_dir, Some(&profile)).unwrap();
+    assert_eq!(settings.favorites.len(), 3);
 }
 
 #[test]

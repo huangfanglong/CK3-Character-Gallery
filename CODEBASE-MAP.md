@@ -31,7 +31,7 @@ Every save writes the whole archive. So a change has only failed if all later sa
 
 Everything else that touches files or the game runs through `Gallery::in_background`. Its result arrives in a closure on the UI thread, which has to expect that the user went on meanwhile: characters can be gone, collections renamed and dialogs closed. While a dialog is open, such a result must not change what is selected.
 
-After a failed start (`ArchiveState::Failed`) the gallery is empty while the file on disk is not. `Gallery::save` refuses to write until the archive is open. A settings file that another program holds is read again every second (`Gallery::poll_settings`), and nothing is saved over it before. The dock stays away until its settings are known, because the user may have turned it off.
+After a failed start (`ArchiveState::Failed`) the gallery is empty while the file on disk is not. `Gallery::save` refuses to write until the archive is open. A settings file that another program holds is read again every second (`Gallery::poll_settings`), and nothing is saved over it before. The same goes for the old profile that the settings are taken over from. The dock stays away until its settings are known, because the user may have turned it off.
 
 When Windows shuts down it ends the program right after the hook `on_quit` in `main.rs`, so that hook waits for the last save. Otherwise the window closes at once, and `on_quit_cleanup` waits behind the scenes.
 
@@ -74,7 +74,7 @@ Element keys such as `card-<id>` identify elements for animations, focus and the
 
 - The folder is the one of versions 3 and 4. Electron named it after the package, not after the product.
 - The format is the one of version 4, so both can open an archive. Unknown fields are kept.
-- `store.rs` replaces files through a temporary one. It leaves out only what is damaged, after copying the original.
+- `store.rs` replaces files through a temporary one. It leaves out only what is damaged, after copying the original. When the user deletes something, these copies go as well, but only once the new archive is in place.
 - `old_profile.rs` reads favorites and settings once from the browser profile of version 4.
 
 ## Taking portraits (`crates/capture`)
@@ -112,7 +112,8 @@ The dock allows one action at a time (`LinkWork` in `dock/link.rs`): a second Ap
 - Only elements marked with `.hit()` receive the pointer. Everything else belongs to the game.
 - The dock's window reaches above the edge of the screen (`LIFT` in `dock/window.rs`), because a pointer that is thrown against the edge aims beyond it.
 - The view reports where it is drawn (`report_outline`). `update_guard` passes that on to the pointer guard.
-- The dock looks at the clipboard every 400 ms, and only while its bar is visible.
+- The dock looks at the clipboard every 400 ms, and only while its bar is visible. Quick add and Apply read it once more. The program that owns it can hang, so they stop waiting after ten seconds (`CLIPBOARD_LIMIT`) and ignore an answer that comes later.
+- When a text field of the dock loses the keyboard, Windows says so before the monitor knows who has it now. `Gallery::settle_leaving` waits until that is clear. Only another window in front means that the user left the game.
 - A command that waits for something is refused while another one runs (`Dock::is_busy`).
 
 ## Tests and releases

@@ -6,7 +6,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use archive::{Collection, MAX_NAME_LENGTH, Settings, SortMode, text_length};
+use archive::{Collection, MAX_NAME_LENGTH, Saved, Settings, SortMode, text_length};
 use rune::{FileDialogOptions, FileDialogResult, TextEdit, Tx};
 
 use super::{ArchiveState, Dialog, Gallery};
@@ -16,8 +16,7 @@ use crate::windows::documents_folder;
 /// How often a settings file is read again that another program holds.
 const SETTINGS_RETRY: Duration = Duration::from_secs(1);
 
-/// Hears how many recovery copies were removed.
-type Done = Box<dyn FnOnce(Result<usize, String>) + Send>;
+type Done = Box<dyn FnOnce(Result<Saved, String>) + Send>;
 
 struct Job {
     data_dir: PathBuf,
@@ -237,10 +236,10 @@ impl Gallery {
         !self.saves.undecided.is_empty()
     }
 
-    fn saved(&mut self, number: u64, result: Result<usize, String>, tx: &mut Tx) {
+    fn saved(&mut self, number: u64, result: Result<Saved, String>, tx: &mut Tx) {
         match result {
-            Ok(copies_removed) => {
-                if copies_removed > 0 {
+            Ok(saved) => {
+                if saved.copies_removed > 0 {
                     self.warning
                         .take_if(|warning| warning.contains("recovery copy"));
                 }
@@ -250,6 +249,9 @@ impl Gallery {
                     .pop_front_if(|(change, _)| *change <= number)
                 {
                     then(self, true, tx);
+                }
+                if let Some(problem) = saved.problem {
+                    self.inform(problem, tx);
                 }
             }
             /* The next save contains this change as well. */

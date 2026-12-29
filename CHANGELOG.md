@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A game dock that you turned off no longer appears when its settings are in use at launch.
 - Animated portraits no longer keep playing while a borderless CK3 covers the gallery.
 - Live Game Link no longer reads all of CK3's memory in the main menu or while a save loads. That could fill the RAM and keep Import and Apply off for minutes after loading.
+- Clicking back into CK3 after typing in the game dock no longer closes the portrait frame or stops a recording.
+- The recovery copy of a damaged archive is no longer deleted when saving fails, and the damaged archive stays in place until its replacement is ready.
 - The README names the folder of your archive correctly.
 
 ### Removed

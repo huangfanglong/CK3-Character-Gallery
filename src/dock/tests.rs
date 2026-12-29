@@ -149,6 +149,65 @@ fn without_copied_dna_there_is_no_draft() {
     fails(&mut test, "Copy persistent or Base64 DNA");
 }
 
+/// The program that owns the clipboard can hang.
+#[test]
+fn quick_add_does_not_wait_forever_for_the_clipboard() {
+    let mut test = playing();
+    send(&mut test, Command::QuickAdd);
+    let mut unanswered = test.rt.take_clipboard_read_requests();
+    send(&mut test, Command::QuickAdd);
+    unanswered.extend(test.rt.take_clipboard_read_requests());
+    assert_eq!(unanswered.len(), 1, "a second click asks nothing");
+    test.rt.frame(8.0);
+    assert!(test.s().dock.shown.busy);
+    test.rt.frame(2.1);
+    let error = "The clipboard did not answer in time. Nothing was added.";
+    fails(&mut test, error);
+    assert!(!test.s().dock.shown.busy);
+
+    /* What comes now belongs to nothing that the user still waits for. */
+    send(&mut test, Command::Close);
+    send(&mut test, Command::QuickAdd);
+    unanswered.extend(test.rt.take_clipboard_read_requests());
+    test.rt.update(|s, tx| s.game_changed(None, tx));
+    assert!(!test.s().dock.shown.busy, "the user left the game");
+    for request in unanswered {
+        let answer = ClipboardContent::new(dna());
+        test.rt.complete_clipboard_read(request.id, answer);
+        test.frames();
+    }
+    assert_eq!(panel(&test), Panel::Compact);
+    assert!(test.s().dock.draft.is_none());
+}
+
+#[test]
+fn dna_from_before_is_not_offered_while_the_clipboard_gives_no_answer() {
+    let mut test = playing();
+    let look = |test: &mut Test, now: f64| {
+        test.rt.update(move |s, tx| s.look_at_clipboard(now, tx));
+        test.rt.take_clipboard_read_requests()
+    };
+    let answer = |test: &mut Test, id| {
+        let copied = ClipboardContent::new(dna());
+        test.rt.complete_clipboard_read(id, copied);
+        test.frames();
+    };
+    let asked = look(&mut test, 0.0);
+    answer(&mut test, asked[0].id);
+    assert!(test.s().dock.shown.can_add);
+
+    /* Something else was copied. */
+    test.rt.state.dock.clipboard.sequence = None;
+    let asked = look(&mut test, 20.0);
+    assert_eq!(asked.len(), 1);
+    assert!(look(&mut test, 29.0).is_empty(), "it is asked only once");
+    assert!(test.s().dock.shown.can_add, "it may only be slow");
+    look(&mut test, 30.5);
+    assert!(!test.s().dock.shown.can_add);
+    answer(&mut test, asked[0].id);
+    assert!(test.s().dock.shown.can_add, "nothing newer was copied");
+}
+
 #[test]
 fn an_open_editor_is_not_disturbed_and_the_name_is_kept_for_another_try() {
     let mut test = playing();
@@ -342,6 +401,46 @@ fn typing_in_the_dock_does_not_count_as_leaving_the_game() {
         },
     );
     succeeds(&mut test);
+}
+
+/// Windows tells the dock that it lost the keyboard before the monitor knows who has it now.
+#[test]
+fn a_click_into_the_game_after_typing_keeps_the_portrait_frame() {
+    let mut test = playing();
+    draft(&mut test, "Ragnhild", true);
+    test.until("the frame is shown", |s| {
+        matches!(s.dock.shown.panel, Panel::Framing { .. })
+    });
+    let stop_typing = |test: &mut Test| {
+        test.rt.update(|s, _| s.dock_editing(true));
+        test.rt.update(|s, tx| s.game_changed(None, tx));
+        test.rt.update(|s, tx| s.dock_left(tx));
+        test.frames();
+    };
+    stop_typing(&mut test);
+    test.rt.update(|s, tx| s.game_changed(game(NO_WINDOW), tx));
+    test.rt.frame(FRONT_LIMIT);
+    assert!(matches!(panel(&test), Panel::Framing { .. }));
+
+    /* This time the game does not come back. */
+    stop_typing(&mut test);
+    test.rt.frame(FRONT_LIMIT);
+    fails(&mut test, "no longer in the foreground");
+    assert_eq!(court_size(&test), 4, "the character is still saved");
+}
+
+#[test]
+fn only_another_window_in_front_means_that_the_game_was_left() {
+    let (the_game, another) = (7, 8);
+    for (front, waited, expected) in [
+        (Some(the_game), 60.0, false),
+        (Some(another), 0.0, true),
+        (None, 0.5, false),
+        (None, FRONT_LIMIT, true),
+    ] {
+        let left = is_left(front, the_game, waited);
+        assert_eq!(left, expected, "{front:?} after {waited} seconds");
+    }
 }
 
 #[test]

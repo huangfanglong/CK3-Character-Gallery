@@ -5,6 +5,7 @@ use archive::now;
 use rune::Tx;
 
 use super::Panel;
+use super::link::{CLIPBOARD_LIMIT, WATCH_INTERVAL};
 use crate::gallery::Gallery;
 use crate::live::{Phase, Place};
 
@@ -58,8 +59,16 @@ impl Gallery {
     }
 
     pub(super) fn quick_add(&mut self, tx: &mut Tx) {
+        self.dock.drafts += 1;
+        let number = self.dock.drafts;
+        self.dock.adding = Some((number, tx.clock() + CLIPBOARD_LIMIT));
         /* The clipboard can have changed since the button was turned on. */
-        tx.read_clipboard(|s: &mut Gallery, content, _| {
+        tx.read_clipboard(move |s: &mut Gallery, content, _| {
+            let is_expected = |adding: &mut (u64, f64)| adding.0 == number;
+            if s.dock.adding.take_if(is_expected).is_none() {
+                /* Too late. The user went on with something else. */
+                return;
+            }
             let dna = content.text().trim().to_owned();
             if archive::is_valid_dna(&dna) {
                 s.open_draft(dna, String::new(), false);
@@ -70,6 +79,18 @@ impl Gallery {
                 s.dock_error(error);
             }
         });
+    }
+
+    /// The program that owns the clipboard can hang.
+    pub(super) fn watch_quick_add(&mut self, now: f64, tx: &mut Tx) {
+        let Some((_, until)) = self.dock.adding else {
+            return;
+        };
+        if now < until {
+            return tx.wake_after(WATCH_INTERVAL);
+        }
+        self.dock.adding = None;
+        self.dock_error("The clipboard did not answer in time. Nothing was added.");
     }
 
     pub(super) fn create_from_dock(&mut self, name: String, frame: bool, tx: &mut Tx) {
@@ -226,6 +247,7 @@ impl Gallery {
         self.dock.panel = Panel::Compact;
         self.dock.draft = None;
         self.dock.saving = false;
+        self.dock.adding = None;
     }
 
     /// Closes the panel and removes the character, if it was saved already.

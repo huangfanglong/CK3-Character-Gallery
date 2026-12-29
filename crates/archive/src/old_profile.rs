@@ -10,15 +10,27 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-/// Everything that pages from `file://` stored. Damaged parts of the files are left out.
+/// `ERROR_SHARING_VIOLATION` and `ERROR_LOCK_VIOLATION`.
+const IN_USE: [i32; 2] = [32, 33];
+
+/// Everything that pages from `file://` stored. What is damaged or missing is left out. An error
+/// means that another program uses one of the files at the moment, so that it pays to wait.
 pub(crate) fn read_local_storage(profile: &Path) -> io::Result<HashMap<String, String>> {
     let mut entries = Entries::default();
-    for file in fs::read_dir(profile.join("Local Storage").join("leveldb"))? {
-        let path = file?.path();
-        match path.extension().and_then(OsStr::to_str) {
-            Some("log") => read_log(&fs::read(path)?, &mut entries),
-            Some("ldb") => read_table(&fs::read(path)?, &mut entries).unwrap_or_default(),
-            _ => {}
+    let files = fs::read_dir(profile.join("Local Storage").join("leveldb"));
+    for file in files.into_iter().flatten().flatten() {
+        let path = file.path();
+        let kind = path.extension().and_then(OsStr::to_str);
+        if !matches!(kind, Some("log" | "ldb")) {
+            continue;
+        }
+        match fs::read(&path) {
+            Ok(log) if kind == Some("log") => read_log(&log, &mut entries),
+            Ok(table) => read_table(&table, &mut entries).unwrap_or_default(),
+            Err(error) if error.raw_os_error().is_some_and(|e| IN_USE.contains(&e)) => {
+                return Err(error);
+            }
+            Err(_) => {}
         }
     }
     Ok(entries.into_values())

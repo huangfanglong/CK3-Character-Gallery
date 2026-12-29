@@ -99,6 +99,14 @@ impl Monitor {
         lock(&self.current).clone()
     }
 
+    /// The window in front at this very moment, whatever it is. While one takes the place of
+    /// another, there can be none.
+    pub fn front(&self) -> Option<isize> {
+        // SAFETY: only asks for the handle.
+        let hwnd = unsafe { GetForegroundWindow() };
+        (!hwnd.is_null()).then_some(hwnd as isize)
+    }
+
     /// Brings a window to the front. Windows allows this while one of our own is there.
     pub fn restore_focus(&self, hwnd: isize) -> bool {
         // SAFETY: Windows checks the handle.

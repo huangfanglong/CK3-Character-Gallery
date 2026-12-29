@@ -30,7 +30,7 @@ pub use rules::{
 pub use settings::{
     CaptureFrame, CaptureFrames, DockPosition, DockPreferences, LiveLink, Settings,
 };
-pub use store::{Opened, open, save};
+pub use store::{Opened, Saved, open, save};
 pub use time::now;
 pub use transfer::{
     ExportInfo, duplicate_character, duplicate_collection, export_collection, export_folder,

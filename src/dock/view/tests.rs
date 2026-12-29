@@ -3,6 +3,7 @@
 use rune::{App, AppSpec, ClipboardContent, Env, Key, KeyEvent, Runtime};
 
 use super::*;
+use crate::dock::FRONT_LIMIT;
 use crate::dock::tests::playing;
 use crate::tests::{Test, dna};
 
@@ -243,6 +244,8 @@ fn losing_the_keyboard_to_another_program_keeps_what_was_typed() {
     screen.test.rt.update(|s, tx| s.game_changed(None, tx));
     screen.dock.window_focus(false);
     screen.settle();
+    /* No window is in front in a test, so the gallery waits as long as it can. */
+    screen.test.rt.frame(FRONT_LIMIT);
     assert!(!screen.has_keyboard());
     assert_eq!(screen.dock.state.name.text.to_string(), "Ragnhild");
     assert!(matches!(

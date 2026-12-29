@@ -115,6 +115,12 @@ impl Drop for Replacement {
     }
 }
 
+/// Copies a file. The copy is complete on the disk after this, so the original may go.
+pub(crate) fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    fs::copy(from, to)?;
+    File::options().write(true).open(to)?.sync_all()
+}
+
 /// The same path with something added to the last name in it.
 pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_owned();

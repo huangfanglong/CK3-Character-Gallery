@@ -72,6 +72,30 @@ fn names_can_be_changed_where_they_stand() {
     assert!(test.shows("rename-character"));
 }
 
+/// Ctrl+F closes Quick Look and the field in it before that one notices that it is left.
+#[test]
+fn a_name_that_is_being_typed_is_kept_when_the_search_opens() {
+    let mut test = Test::open(&court());
+    test.click("card-m");
+    test.click("quick-name");
+    test.write(" of Canossa");
+    test.ctrl('f');
+    test.says("Character record renamed.");
+    assert_eq!(test.saved()[0].characters[2].name, "Matilda of Canossa");
+    assert!(!test.shows("quick-look"));
+    test.write("canossa");
+    assert_eq!(test.names(), ["Matilda of Canossa"], "the search is ready");
+
+    test.click("card-m");
+    test.click("quick-name");
+    test.ctrl('a');
+    test.press(Key::Backspace);
+    test.ctrl('f');
+    test.says("Character name cannot be empty.");
+    assert_eq!(test.names(), ["Matilda of Canossa"]);
+    assert!(test.s().rename.is_none() && !test.shows("quick-look"));
+}
+
 #[test]
 fn a_title_is_saved_when_its_field_is_left() {
     let mut test = Test::open(&court());

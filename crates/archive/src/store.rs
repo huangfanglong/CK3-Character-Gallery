@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::files::{Replacement, file_error, parse_json, read_existing};
+use crate::files::{Replacement, copy_file, file_error, parse_json, read_existing};
 use crate::model::{Character, Collection, new_id};
 use crate::rules::{MAX_NAME_LENGTH, numbered_name, shorten, text_length, trim};
 use crate::time::now;
@@ -23,6 +23,14 @@ pub struct Opened {
     /// The untouched original of a damaged archive. [`save`] removes it as soon as something
     /// is deleted from the archive.
     pub recovery_file: Option<PathBuf>,
+}
+
+/// What became of the recovery copies in a save.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Saved {
+    pub copies_removed: usize,
+    /// Why another one is still there, as a message for the user.
+    pub problem: Option<String>,
 }
 
 /// Opens the archive in `data_dir`, or creates it. Damaged entries are left out after the
@@ -50,11 +58,7 @@ fn open_at(data_dir: &Path, now: i64) -> Result<Opened, String> {
         .filter(|contents| !contents.collections.is_empty() || contents.lost == 0);
     let Some(mut contents) = usable else {
         let collections = default_collections();
-        // The new file is complete before the old one goes, so that a failure changes nothing.
-        let replacement =
-            Replacement::write(&file, &archive_json(&collections)).map_err(file_error(&file))?;
-        fs::rename(&file, &recovery_file).map_err(file_error(&file))?;
-        replacement.commit().map_err(file_error(&file))?;
+        replace_damaged(&file, &recovery_file, &collections)?;
         let warning =
             format!("The archive was unreadable. A recovery copy was saved as {recovery_name}.");
         return Ok(Opened {
@@ -74,9 +78,7 @@ fn open_at(data_dir: &Path, now: i64) -> Result<Opened, String> {
     let damage = describe_damage(contents.lost, contents.incomplete);
     let damaged = damage.is_some();
     if damaged {
-        // The next save drops what is damaged. Without a copy of it, that must not happen.
-        fs::copy(&file, &recovery_file).map_err(file_error(&recovery_file))?;
-        write_archive(&file, &collections).map_err(file_error(&file))?;
+        replace_damaged(&file, &recovery_file, &collections)?;
     } else if separated || renamed.is_some() {
         // Favorites and the dock remember IDs and names, so they must stay the same from now
         // on. Nothing is left out here, so a file that cannot be written now is no problem.
@@ -124,9 +126,9 @@ fn describe_damage(lost: usize, incomplete: usize) -> Option<String> {
     (!sentences.is_empty()).then(|| sentences.join(" "))
 }
 
-/// Replaces the archive and returns how many recovery copies were removed. That happens when a
-/// record or a collection name disappears, because a copy would keep what the user deleted.
-pub fn save(data_dir: &Path, collections: &[Collection]) -> Result<usize, String> {
+/// Replaces the archive. If a record or a collection name disappears with that, the recovery
+/// copies go as well, because they would keep what the user deleted.
+pub fn save(data_dir: &Path, collections: &[Collection]) -> Result<Saved, String> {
     let valid = collections.iter().all(|collection| {
         !trim(&collection.name).is_empty()
             && collection
@@ -139,22 +141,19 @@ pub fn save(data_dir: &Path, collections: &[Collection]) -> Result<usize, String
     }
 
     let file = prepare(data_dir)?;
-    let previous = fs::read(&file)
-        .ok()
-        .and_then(|source| read_archive(&source));
-    let replacement =
-        Replacement::write(&file, &archive_json(collections)).map_err(file_error(&file))?;
+    let previous = read_existing(&file).map_err(file_error(&file))?;
+    let previous = previous.and_then(|source| read_archive(&source));
+    write_archive(&file, collections).map_err(file_error(&file))?;
     // Nobody knows what an unreadable archive contained, so its copies go as well.
     let removes_content = previous.is_none_or(|previous| {
         previous.lost > 0 || removes_content(&previous.collections, collections)
     });
-    let removed_copies = if removes_content {
-        remove_recovery_copies(data_dir).map_err(file_error(data_dir))?
+    // Not before the new archive is in place: if that fails, the copies are still needed.
+    Ok(if removes_content {
+        remove_recovery_copies(data_dir)
     } else {
-        0
-    };
-    replacement.commit().map_err(file_error(&file))?;
-    Ok(removed_copies)
+        Saved::default()
+    })
 }
 
 /// Creates the folders of the archive and returns the path of its file.
@@ -174,6 +173,23 @@ fn archive_json(collections: &[Collection]) -> Value {
 
 fn write_archive(file: &Path, collections: &[Collection]) -> io::Result<()> {
     Replacement::write(file, &archive_json(collections))?.commit()
+}
+
+/// Replaces an archive of which something had to be left out. The original is copied first, so
+/// that nothing of it is lost and there is an archive at every moment.
+fn replace_damaged(
+    file: &Path,
+    recovery_file: &Path,
+    collections: &[Collection],
+) -> Result<(), String> {
+    let result = copy_file(file, recovery_file)
+        .map_err(file_error(recovery_file))
+        .and_then(|()| write_archive(file, collections).map_err(file_error(file)));
+    if result.is_err() {
+        // The original is still in its place. The next attempt makes a copy of its own.
+        let _ = fs::remove_file(recovery_file);
+    }
+    result
 }
 
 /// What is usable in an archive file.
@@ -285,22 +301,30 @@ fn removes_content(previous: &[Collection], next: &[Collection]) -> bool {
         || fewer(count(ids(previous)), count(ids(next)))
 }
 
-fn remove_recovery_copies(data_dir: &Path) -> io::Result<usize> {
+/// Another program can hold a copy. The archive is saved by then, so that is only reported.
+fn remove_recovery_copies(data_dir: &Path) -> Saved {
     let prefix = format!("{ARCHIVE_NAME}.corrupt-");
-    let mut removed = 0;
-    for entry in fs::read_dir(data_dir)? {
-        let entry = entry?;
+    let mut saved = Saved::default();
+    for entry in fs::read_dir(data_dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let number = name.to_str().and_then(|name| name.strip_prefix(&prefix));
         let is_copy = number.is_some_and(|number| {
             !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit())
         });
-        if is_copy && entry.file_type()?.is_file() {
-            fs::remove_file(entry.path())?;
-            removed += 1;
+        if !is_copy || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => saved.copies_removed += 1,
+            Err(error) => {
+                let error = file_error(&entry.path())(error);
+                saved.problem = Some(format!(
+                    "Your change is saved, but a recovery copy still contains what you removed. Delete it yourself: {error}"
+                ));
+            }
         }
     }
-    Ok(removed)
+    saved
 }
 
 #[cfg(test)]
