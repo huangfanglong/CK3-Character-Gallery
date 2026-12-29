@@ -602,6 +602,16 @@ impl Gallery {
         self.update_guard();
     }
 
+    /// A display came, went or changed. The windows over the game have to follow, even if the
+    /// game itself stays where it is.
+    pub fn displays_changed(&mut self) {
+        if let Some(surface) = &mut self.dock.surface {
+            surface.place_again();
+        }
+        self.publish_dock();
+        self.hud.place();
+    }
+
     /// The dock says where it is in its window now.
     pub fn dock_outline(&mut self, outline: Vec<[f32; 4]>) {
         self.dock.outline = outline;

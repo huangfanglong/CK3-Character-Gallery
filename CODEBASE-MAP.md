@@ -107,7 +107,7 @@ The dock allows one action at a time (`LinkWork` in `dock/link.rs`): a second Ap
 
 ## The dock
 
-- `Monitor` reports the game in front, `Gallery::game_changed` moves the windows over it.
+- `Monitor` reports the game in front, `Gallery::game_changed` moves the windows over it. `Gallery::displays_changed` puts them into place again when a display comes, goes or changes.
 - The windows are always on top and never take the keyboard, except while a text field of the dock is used (`take_keyboard`, `let_go_of_keyboard` in `dock/window.rs`).
 - Only elements marked with `.hit()` receive the pointer. Everything else belongs to the game.
 - The dock's window reaches above the edge of the screen (`LIFT` in `dock/window.rs`), because a pointer that is thrown against the edge aims beyond it.
@@ -121,6 +121,6 @@ The dock allows one action at a time (`LinkWork` in `dock/link.rs`): a second Ap
 - `src/tests/` and `src/dock/tests.rs` drive the real interface without a window: clicks, keys, drags, the clipboard and file dialogs. `Test::break_saving` makes saves fail.
 - The tests of `crates/capture` use windows on a desktop that is never shown. So does the one for portraits behind the game, with `capture::testing`.
 - The tests of `crates/live-link` read a small simulated game (`simulation.rs`).
-- `.github/workflows/ci.yml` runs all checks for every push. On `main` it publishes the program as a release if there is none for the version in `Cargo.toml` yet. The text of the release is that version's section of the changelog.
+- `.github/workflows/ci.yml` runs all checks for every push. At the end it starts the finished program and closes it again. On `main` it publishes the program as a release if there is none for the version in `Cargo.toml` yet. The text of the release is that version's section of the changelog.
 
 To release a version: change `version` in `Cargo.toml`, run `cargo build`, and add a section to the changelog.

@@ -134,6 +134,34 @@ fn a_typed_title_is_kept_when_another_character_is_opened_or_the_gallery_closes(
 }
 
 #[test]
+fn a_typed_name_is_kept_when_the_gallery_closes() {
+    let mut test = Test::open(&court());
+    test.click("card-m");
+    test.click("quick-name");
+    test.write(" of Canossa");
+    test.rt.request_quit(rune::QuitReason::User);
+    test.frames();
+    test.s().saver.finish(Duration::from_secs(5));
+    assert_eq!(test.saved()[0].characters[2].name, "Matilda of Canossa");
+}
+
+#[test]
+fn ctrl_n_does_not_close_an_editor() {
+    let mut test = Test::open(&court());
+    test.click("card-m");
+    test.click("quick-tab-Notes");
+    test.click("note");
+    test.write("A long note");
+    test.ctrl('n');
+    assert!(matches!(test.s().dialog, Some(Dialog::Notes { .. })));
+    test.ctrl('s');
+    test.until("the note is saved", |s| s.dialog.is_none());
+    assert_eq!(test.s().character("m").unwrap().note, "A long note");
+    test.ctrl('n');
+    assert!(matches!(test.s().dialog, Some(Dialog::NewCharacter { .. })));
+}
+
+#[test]
 fn notes_become_tags() {
     let mut test = Test::open(&court());
     test.click("card-m");

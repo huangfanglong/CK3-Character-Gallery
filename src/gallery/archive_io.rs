@@ -427,7 +427,7 @@ impl Gallery {
                 s.done("Collection imported into the archive.", tx);
             } else if let Some(sample) = sample {
                 s.collections.retain(|c| c.name != name);
-                s.return_to_sample(sample);
+                s.return_to_sample(sample, tx);
                 s.delete_unused(images, |_, _, _| {});
             }
         });

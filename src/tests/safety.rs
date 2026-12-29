@@ -23,6 +23,9 @@ fn an_archive_without_characters_shows_a_sample_that_is_never_saved() {
 #[test]
 fn the_first_character_leaves_the_sample_unless_it_cannot_be_saved() {
     let mut test = Test::open(&[Collection::new("Default")]);
+    let has_title = |id: &String| !test.s().character(id).unwrap().title.is_empty();
+    let ruler = test.s().visible_ids().into_iter().find(has_title).unwrap();
+    test.click(&format!("card-{ruler}"));
     test.break_saving(true);
     test.ctrl('n');
     test.write("Olga");
@@ -30,6 +33,9 @@ fn the_first_character_leaves_the_sample_unless_it_cannot_be_saved() {
     test.says("No record was added");
     assert!(test.s().is_sample());
     assert_eq!(test.names().len(), 6);
+    let open = test.s().selected_character().expect("it is open again");
+    assert_eq!(open.id, ruler);
+    assert_eq!(test.s().title.edit.text.to_string(), open.title);
 
     test.break_saving(false);
     test.ctrl('n');

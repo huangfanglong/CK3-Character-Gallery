@@ -34,12 +34,15 @@ pub enum PictureSize {
     Large,
 }
 
+/// The file, how large it is shown, and the scale of the display in percent.
+type PictureKey = (PathBuf, PictureSize, u32);
+
 /// Pictures are read and decoded elsewhere. The view asks for one and shows it once it is there.
 #[derive(Default)]
 pub struct PortraitCache {
     images: Option<ImageCache>,
     waker: Option<Waker>,
-    entries: RefCell<HashMap<(PathBuf, PictureSize), (Picture, u64)>>,
+    entries: RefCell<HashMap<PictureKey, (Picture, u64)>>,
     round: Cell<u64>,
 }
 
@@ -70,14 +73,15 @@ impl PortraitCache {
         let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase());
         let extension = extension.unwrap_or_default();
         let is_loop = matches!(extension.as_str(), "webm" | "mp4");
-        /* Loops and animated pictures look the same at every size, so one of each is enough. */
-        let size = if is_loop || extension == "gif" {
-            PictureSize::Large
+        /* Loops and animated pictures look the same at every size, so one of each is enough.
+        Others are decoded just as large as they are shown, which depends on the display. */
+        let (size, percent) = if is_loop || extension == "gif" {
+            (PictureSize::Large, 100)
         } else {
-            size
+            (size, (scale * 100.0).round() as u32)
         };
         let mut entries = self.entries.borrow_mut();
-        let key = (path.to_owned(), size);
+        let key = (path.to_owned(), size, percent);
         if let Some((picture, last)) = entries.get_mut(&key) {
             *last = self.round.get();
             return Some(picture.clone());
@@ -434,9 +438,15 @@ impl Gallery {
         tx: &mut Tx,
         then: impl FnOnce(&mut Gallery, bool, &mut Tx) + 'static,
     ) {
-        let Some(character) = self.character_mut(id) else {
+        let has_room = self.has_room_for_portrait(id);
+        let Some(character) = self.character_mut(id).filter(|_| has_room) else {
             self.delete_unused(vec![image], |_, _, _| {});
-            self.inform("The selected character is no longer available.", tx);
+            /* Others can have been added since this one was chosen. */
+            let problem = match self.character(id) {
+                Some(_) => portraits_full(),
+                None => "The selected character is no longer available.".into(),
+            };
+            self.inform(problem, tx);
             return then(self, false, tx);
         };
         let (id, before) = (id.to_owned(), (character.cover_index, character.modified));

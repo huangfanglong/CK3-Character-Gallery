@@ -268,6 +268,40 @@ fn there_is_room_for_five_portraits() {
     assert!(test.rt.file_dialog().is_none());
 }
 
+/// Both are chosen while there is still room for one.
+#[test]
+fn a_sixth_portrait_is_refused_even_if_it_was_chosen_in_time() {
+    let mut test = with_portraits("m", 4);
+    test.click("card-m");
+    for name in ["fifth.png", "sixth.png"] {
+        let file = test.folder.join(name);
+        fs::write(&file, name).unwrap();
+        test.rt.update(|s, tx| s.choose_portrait(tx));
+        test.rt.resolve_file_dialog(Some(file)).unwrap();
+    }
+    test.says("This character already has 5 portrait variants.");
+    test.until("the surplus file is gone", |s| files(s) == 5);
+    assert_eq!(images(&test, "m").len(), 5);
+}
+
+/// A picture is only decoded as large as it is shown, and the window can move to a display that
+/// shows it larger.
+#[test]
+fn a_picture_is_sharp_on_every_display() {
+    let white = vec![255; 450 * 450 * 4];
+    let test = with_files("m", "png", &[crate::gallery::png(&white).unwrap()]);
+    let file = images(&test, "m").remove(0);
+    let width = |scale| {
+        let picture = test.s().portraits.picture(&file, PictureSize::Card, scale);
+        let Some(Picture::Still(image)) = picture else {
+            panic!("it does not move");
+        };
+        image.wait().unwrap();
+        image.pixels().to_rgba().unwrap().0
+    };
+    assert_eq!([1.0, 1.25, 1.0].map(width), [360, 450, 360]);
+}
+
 #[test]
 fn a_file_is_added_as_it_is() {
     let mut test = Test::open(&court());

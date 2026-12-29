@@ -85,6 +85,7 @@ fn app(data_dir: PathBuf, size: (f32, f32)) -> App<Gallery> {
         .on_focus(|s, focused, tx| s.focus_changed(focused, tx))
         .on_quit(|s, tx| {
             s.commit_title(tx);
+            s.finish_rename(tx);
             /* When Windows shuts down it ends the program right after this, without the clean-up
             below. The saver stays open, because the user can still cancel the shutdown. */
             if rune::session_ending() {
@@ -125,6 +126,7 @@ fn main() {
     let link = LiveLink::new(data_dir.join("live-layout-cache.json"));
     let mut app = app(data_dir, windows::fitting_size(SIZE));
     let handle = app.handle();
+    let displays = handle.clone();
     let surface = Surface::new(&mut app, handle.clone());
     let hud = Hud::new(&mut app);
     handle.update(move |s, _| {
@@ -136,5 +138,6 @@ fn main() {
             instance.mark_window(hwnd as isize);
         }
     })
+    .on_displays(move |_, _| displays.update(|s, _| s.displays_changed()))
     .run();
 }

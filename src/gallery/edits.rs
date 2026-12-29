@@ -13,6 +13,8 @@ const GONE: &str = "The selected character is no longer available.";
 pub struct SampleView {
     sample: Vec<Collection>,
     open: String,
+    all: bool,
+    sort: SortMode,
     selected: Option<String>,
 }
 
@@ -72,6 +74,8 @@ impl Gallery {
         let view = SampleView {
             sample: std::mem::replace(&mut self.collections, own),
             open: std::mem::take(&mut self.open),
+            all: self.all,
+            sort: self.sort,
             selected: self.selected.take(),
         };
         self.open = self.collections[0].name.clone();
@@ -80,10 +84,11 @@ impl Gallery {
         Some(view)
     }
 
-    pub fn return_to_sample(&mut self, view: SampleView) {
+    pub fn return_to_sample(&mut self, view: SampleView, tx: &mut Tx) {
         self.own = Some(std::mem::replace(&mut self.collections, view.sample));
         self.open = view.open;
-        self.selected = view.selected;
+        (self.all, self.sort) = (view.all, view.sort);
+        self.select(view.selected, tx);
     }
 
     pub fn start_empty(&mut self, tx: &mut Tx) {
@@ -131,7 +136,7 @@ impl Gallery {
                 s.select(None, tx);
             }
             if let Some(sample) = sample {
-                s.return_to_sample(sample);
+                s.return_to_sample(sample, tx);
             }
             then(s, None, tx);
         });
@@ -198,7 +203,7 @@ impl Gallery {
                 s.done("Collection created.", tx);
             } else if let Some(sample) = sample {
                 s.collections.retain(|c| c.name != name);
-                s.return_to_sample(sample);
+                s.return_to_sample(sample, tx);
             }
         });
     }

@@ -14,7 +14,6 @@ pub fn on_key(s: &mut Gallery, event: &KeyEvent, tx: &mut Tx) -> bool {
     let comparing = in_comparison(tx);
     let dialog = s.dialog.is_some();
     let naming = matches!(s.dialog, Some(Dialog::NewCharacter { .. }));
-    let capturing = matches!(s.dialog, Some(Dialog::Crop(_) | Dialog::Capture(_)));
     match &event.key {
         Key::Command('v') if naming || (typing && !dialog) => {
             /* The field takes the text itself, but it cannot take a picture. */
@@ -28,7 +27,7 @@ pub fn on_key(s: &mut Gallery, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
             s.copy_dna(tx);
         }
-        Key::Command('n') if !capturing => s.new_character(None, None),
+        Key::Command('n') if !dialog => s.new_character(None, None),
         Key::Command('f') if !dialog => s.search(tx),
         Key::Command('s') => match s.dialog {
             Some(Dialog::Dna { .. }) => s.save_dna(tx),

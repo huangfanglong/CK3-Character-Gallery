@@ -66,7 +66,7 @@ Favorites stay on the current computer. Collection exports include the records a
 
 ## Run
 
-Download the newest version from the [Releases page](https://github.com/huangfanglong/CK3-Character-Gallery/releases). It is a single file for Windows and needs no installation.
+Download the newest version from the [Releases page](https://github.com/huangfanglong/CK3-Character-Gallery/releases). It is a single file for 64-bit Windows 10 or 11 and needs no installation.
 
 To build it yourself, you need [Rust](https://rustup.rs) and the C++ tools of [Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/). Rust picks the right version by itself.
 

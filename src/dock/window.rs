@@ -43,6 +43,8 @@ pub struct Surface {
     frame: OverlayHandle<FrameView>,
     dock_place: Option<Placement>,
     frame_place: Option<Placement>,
+    /// Windows may have moved the windows, so what is known about their places is not certain.
+    displaced: bool,
 }
 
 impl Surface {
@@ -65,7 +67,13 @@ impl Surface {
             frame: app.overlay(frame, FrameView::new(handle)),
             dock_place: None,
             frame_place: None,
+            displaced: false,
         }
+    }
+
+    /// Lets the next `show` put the windows into place even if they seem to be there.
+    pub fn place_again(&mut self) {
+        self.displaced = true;
     }
 
     /// `crop` is the portrait frame and whether it can be moved.
@@ -114,10 +122,11 @@ impl Surface {
         let has_nothing_above = !is_on_display(&displays, middle, client.y - 1);
         let lift = if has_nothing_above { LIFT / scale } else { 0.0 };
         let dock_place = place(lift, [origin.0 + left, origin.1, dock_width, dock_height]);
+        let displaced = std::mem::take(&mut self.displaced);
         let new_state = state.clone();
         self.dock
             .update(move |view, tx| view.receive(new_state, width, lift, tx));
-        if self.dock_place != Some(dock_place) {
+        if displaced || self.dock_place != Some(dock_place) {
             self.dock.set_display(target());
             self.dock.set_placement(Some(overlay_rect(dock_place.rect)));
         }
@@ -138,7 +147,7 @@ impl Surface {
         };
         self.frame
             .update(move |view, _| view.receive(crop, movable, picture, scale));
-        if self.frame_place != Some(frame_place) {
+        if displaced || self.frame_place != Some(frame_place) {
             self.frame.set_display(target());
             self.frame
                 .set_placement(Some(overlay_rect(frame_place.rect)));

@@ -31,6 +31,8 @@ pub struct Shown {
 pub struct Hud {
     window: Option<OverlayHandle<Shown>>,
     hotkey: &'static str,
+    /// The window that is recorded.
+    game: isize,
     status: Option<Status>,
 }
 
@@ -68,15 +70,21 @@ impl Hud {
         Hud {
             window: Some(window),
             hotkey: "",
+            game: 0,
             status: None,
         }
     }
 
-    /// Gets ready for a recording: the display belongs in the corner of the game's screen.
+    /// Gets ready for a recording.
     pub fn arm(&mut self, hwnd: isize, hotkey: &'static str) {
-        self.hotkey = hotkey;
+        (self.game, self.hotkey) = (hwnd, hotkey);
+        self.place();
+    }
+
+    /// The display belongs in the corner of the game's screen.
+    pub fn place(&self) {
         let Some(window) = &self.window else { return };
-        if let Some(display) = display_of(hwnd).and_then(|display| display.id) {
+        if let Some(display) = display_of(self.game).and_then(|display| display.id) {
             window.set_display(DisplayTarget::Id(display));
         }
         window.set_placement(Some(OverlayPlacement::Edge {

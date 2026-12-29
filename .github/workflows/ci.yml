@@ -24,6 +24,24 @@ jobs:
       - run: cargo test --workspace --release --locked
       - run: cargo run -p licenses --release --locked -- --check
       - run: cargo build --release --locked
+      # A program can be built and still not start. The archive it creates here is a new one.
+      - name: Start the finished program and close it again
+        shell: pwsh
+        run: |
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP appdata
+          $archive = Join-Path $env:APPDATA ck3-character-gallery\character_gallery_data\galleries.json
+          $app = Start-Process target\release\ck3-character-gallery.exe -PassThru
+          $null = $app.Handle # Without this, the exit code is not known later.
+          $limit = (Get-Date).AddSeconds(90)
+          while ($app.MainWindowTitle -ne "The Bloodline Index" -or -not (Test-Path $archive)) {
+            if ($app.HasExited) { throw "It ended by itself with code $($app.ExitCode)." }
+            if ((Get-Date) -gt $limit) { $app.Kill(); throw "Its window or its archive never came." }
+            Start-Sleep -Milliseconds 500
+            $app.Refresh()
+          }
+          $null = $app.CloseMainWindow()
+          if (-not $app.WaitForExit(30000)) { $app.Kill(); throw "It did not close." }
+          if ($app.ExitCode -ne 0) { throw "It closed with code $($app.ExitCode)." }
       # The file that was checked here is also the one that a release publishes.
       - name: Name the program after its version
         shell: bash

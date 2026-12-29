@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Live Game Link no longer reads all of CK3's memory in the main menu or while a save loads. That could fill the RAM and keep Import and Apply off for minutes after loading.
 - Clicking back into CK3 after typing in the game dock no longer closes the portrait frame or stops a recording.
 - The recovery copy of a damaged archive is no longer deleted when saving fails, and the damaged archive stays in place until its replacement is ready.
+- `Ctrl+N` no longer throws away what you typed in an open editor.
+- A name you are still typing is no longer lost when you close the app.
 - The README names the folder of your archive correctly.
 
 ### Removed
