@@ -5,6 +5,40 @@ All notable changes to CK3 Character Gallery will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [5.0.0] - 2026-12-29
+
+### Changed
+- The app is now a native Windows program, written in Rust with [Rune](https://github.com/anomalyco/rune) instead of Electron. It looks and works as before and uses the same archive and settings.
+- The app no longer unpacks itself every time it starts.
+- New live portraits are saved as MP4 instead of WebM. Your existing ones still play. Version 4 and older cannot show the new ones, also not in an exported collection.
+- Large collections show all of their characters right away instead of 48 at a time.
+- When a recording reaches the 25-second limit, the best match found so far is used for a smooth loop.
+- New visual effects: **Quick add**, **Import** and **Apply** in the game dock are now glass pills with moving colors. They hold still when animations are turned off in Windows.
+- A click on one of these buttons is now easy to see: a drop of color spreads in it, it stays lit while it works, and the dock lights up when it is done.
+
+### Added
+- The licenses of the app and of the libraries and fonts in it, under **Help -> Licenses**.
+- The menus in the title bar and those of a right click can be used with the arrow keys.
+
+### Fixed
+- Live Game Link now finds mods whose folder is given relative to CK3's folder in Documents.
+- A change that could not be saved no longer takes later changes or portraits with it.
+- An editor you are typing in no longer closes when an import or a duplicate is finished.
+- Your last change is no longer lost when Windows shuts down right after it.
+- Portraits taken from CK3 no longer contain a black picture when Windows delivers one for a moment.
+- Import, Apply and Undo no longer wait for a long search of CK3, or fail because of it.
+- A game dock that you turned off no longer appears when its settings are in use at launch.
+- Animated portraits no longer keep playing while a borderless CK3 covers the gallery.
+- Live Game Link no longer reads all of CK3's memory in the main menu or while a save loads. That could fill the RAM and keep Import and Apply off for minutes after loading.
+- Clicking back into CK3 after typing in the game dock no longer closes the portrait frame or stops a recording.
+- The recovery copy of a damaged archive is no longer deleted when saving fails, and the damaged archive stays in place until its replacement is ready.
+- `Ctrl+N` no longer throws away what you typed in an open editor.
+- A name you are still typing is no longer lost when you close the app.
+- The README names the folder of your archive correctly.
+
+### Removed
+- Removed running the source code on macOS and Linux for now.
+
 ## [4.0.1] - 2026-12-22
 
 ### Added

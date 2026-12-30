@@ -1,0 +1,5 @@
+# Rune is built and tested with this version.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-msvc"]

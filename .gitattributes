@@ -1,0 +1,2 @@
+# The program shows these texts, so every checkout needs the same line endings.
+assets/*.txt text eol=lf

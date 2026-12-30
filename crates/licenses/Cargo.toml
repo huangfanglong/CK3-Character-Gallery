@@ -1,0 +1,10 @@
+[package]
+name = "licenses"
+description = "Collects the licenses of everything the program contains."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true

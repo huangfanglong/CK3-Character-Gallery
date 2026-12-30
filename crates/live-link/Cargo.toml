@@ -1,0 +1,12 @@
+[package]
+name = "live-link"
+description = "Reads and writes the DNA of the character that is open in a running CK3."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+sha2 = "0.10"
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_Shell"] }
